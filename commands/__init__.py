@@ -16,16 +16,26 @@ from .purge_commands import handle_purge
 from .history_command import handle_history
 from .channel_commands import handle_allow, handle_block
 from .music_command import (
-    handle_music_search, handle_music_select, handle_music_play,
-    handle_music_quality, handle_music_info, handle_music_queue,
-    handle_music_stop, handle_music_skip, handle_vcmusic, handle_vcvideo
+    handle_music_download, handle_music_search, handle_music_select,
+    handle_music_play, handle_music_quality, handle_music_info,
+    handle_music_queue, handle_music_stop, handle_music_skip,
+    handle_vcmusic, handle_vcvideo
 )
+from .video_command import (
+    handle_video_download, handle_video_search, handle_video_select,
+    handle_video_quality
+)
+from cog_manager import CogContext, get_cog_manager, handle_cog_command
 from .utility_commands import handle_afk, handle_snipe, handle_autoreply, handle_donate
 from .sticker_commands import handle_add_sticker, handle_sticker_collection, handle_send_sticker
 from .emoji_commands import handle_emoji_send, handle_emoji_list, handle_emoji_search
 
-def dispatch_command(cmd, args, content, prefix, state, token, channel_id, author_id, author_name, bot, update_state_func, guild_id=None):
+def dispatch_command(cmd, args, content, prefix, state, token, channel_id, author_id, author_name, bot, update_state_func, guild_id=None, raw_msg=None):
     cmd = cmd.lower()
+
+    # ── PLUG-AND-PLAY COG MANAGER ──
+    if cmd in ["cog", "cogs", "plugin", "plugins"]:
+        return handle_cog_command(bot, token, channel_id, args, state, author_id)
 
     # ── HELP ──
     if cmd == "help":
@@ -128,13 +138,19 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
         return handle_emoji_search(bot, token, channel_id, args)
 
     # ── MUSIC & VC ──
+    elif cmd in ["mdl", "mdownload"]:
+        if not state.get("music_enabled", True):
+            lines = ["MUSIC MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
+            return lines, "MUSIC DISABLED", "Music module is currently disabled in settings."
+        return handle_music_download(bot, token, channel_id, args, state, author_id)
+
     elif cmd in ["msearch", "searchmusic"]:
         if not state.get("music_enabled", True):
             lines = ["MUSIC MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
             return lines, "MUSIC DISABLED", "Music module is currently disabled in settings."
         return handle_music_search(bot, token, channel_id, args, state, author_id)
 
-    elif cmd == "mselect":
+    elif cmd in ["ms", "mselect", "mn"]:
         if not state.get("music_enabled", True):
             lines = ["MUSIC MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
             return lines, "MUSIC DISABLED", "Music module is currently disabled in settings."
@@ -158,8 +174,30 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
             return lines, "VC VIDEO DISABLED", "Voice channel video module is currently disabled in settings."
         return handle_vcvideo(bot, token, channel_id, args, state)
 
-    elif cmd in ["mquality", "quality"]:
+    elif cmd in ["mq", "mquality", "quality"]:
         return handle_music_quality(bot, token, channel_id, args, state, update_state_func)
+
+    # ── VIDEO DOWNLOADER ──
+    elif cmd in ["vdl", "vdownload"]:
+        if not state.get("video_enabled", True):
+            lines = ["VIDEO MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
+            return lines, "VIDEO DISABLED", "Video downloader module is currently disabled in settings."
+        return handle_video_download(bot, token, channel_id, args, state, author_id)
+
+    elif cmd in ["vsearch", "searchvideo"]:
+        if not state.get("video_enabled", True):
+            lines = ["VIDEO MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
+            return lines, "VIDEO DISABLED", "Video downloader module is currently disabled in settings."
+        return handle_video_search(bot, token, channel_id, args, state, author_id)
+
+    elif cmd in ["vs", "vselect", "vn"]:
+        if not state.get("video_enabled", True):
+            lines = ["VIDEO MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
+            return lines, "VIDEO DISABLED", "Video downloader module is currently disabled in settings."
+        return handle_video_select(bot, token, channel_id, args, state, author_id)
+
+    elif cmd in ["vq", "vquality"]:
+        return handle_video_quality(bot, token, channel_id, args, state, update_state_func)
 
     elif cmd == "minfo":
         if not state.get("music_enabled", True):
@@ -176,18 +214,38 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
     elif cmd in ["skip", "mskip"]:
         return handle_music_skip(bot, token, channel_id, state)
 
+    # ── PLUG-AND-PLAY COGS (e.g. .save, .saved, custom cogs) ──
+    cog_ctx = CogContext(
+        cmd=cmd,
+        args=args,
+        content=content,
+        prefix=prefix,
+        state=state,
+        token=token,
+        channel_id=channel_id,
+        author_id=author_id,
+        author_name=author_name,
+        guild_id=guild_id,
+        bot=bot,
+        update_state=update_state_func,
+        message=raw_msg or {},
+    )
+    found_cog, cog_result = get_cog_manager().dispatch_command(cmd, cog_ctx)
+    if found_cog:
+        return cog_result
+
     return handle_unknown_command(cmd, prefix)
 
 
 
-def execute(content, prefix, state, token, channel_id, author_id, author_name, bot, update_state_func, guild_id=None):
+def execute(content, prefix, state, token, channel_id, author_id, author_name, bot, update_state_func, guild_id=None, raw_msg=None):
     args = content[len(prefix):].split()
     if not args:
         return
 
     cmd = args[0]
     res = dispatch_command(
-        cmd, args, content, prefix, state, token, channel_id, author_id, author_name, bot, update_state_func, guild_id=guild_id
+        cmd, args, content, prefix, state, token, channel_id, author_id, author_name, bot, update_state_func, guild_id=guild_id, raw_msg=raw_msg
     )
     
     components = None

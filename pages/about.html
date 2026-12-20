@@ -3,9 +3,65 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PROJECT STORMGOD v4.0.0 — About Pokédex</title>
+    <title>PROJECT STORMGOD — About</title>
     <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Space+Grotesk:wght@300;400;700&family=Playfair+Display:ital,wght@0,400;0,900;1,400&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/common/style.css">
+    <style>
+        .about-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+            gap: 1px;
+            background: rgba(255,255,255,0.08);
+            border: 1px solid rgba(255,255,255,0.08);
+            margin: 18px 0 24px;
+        }
+        .about-box {
+            background: #000;
+            padding: 18px 20px;
+        }
+        .about-box h4 {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            color: var(--c2);
+            margin-bottom: 6px;
+        }
+        .about-box p, .about-box li {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 12px;
+            color: rgba(255,255,255,0.62);
+            line-height: 1.6;
+        }
+        .about-code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 11px;
+            color: var(--c2);
+            background: rgba(255,255,255,0.06);
+            padding: 1px 6px;
+            border-radius: 2px;
+        }
+        .about-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 8px;
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 12px;
+        }
+        .about-table th, .about-table td {
+            text-align: left;
+            padding: 8px 10px;
+            border-bottom: 1px solid rgba(255,255,255,0.08);
+            color: rgba(255,255,255,0.78);
+        }
+        .about-table th {
+            color: var(--c2);
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+        }
+    </style>
 </head>
 <body>
 
@@ -14,8 +70,6 @@
         <div class="loader-logo">PROJECT STORMGOD</div>
         <div class="loader-bar-wrap"><div class="loader-bar"></div></div>
     </div>
-
-
 
     <!-- BACKGROUNDS -->
     <div id="bg-wrap"><img id="bg-img" src="" alt="" class="fade-in"></div>
@@ -41,56 +95,81 @@
 
     <!-- ═══ ABOUT SECTION ═══ -->
     <section id="hero">
-        <p class="hero-eyebrow">◈ Information — Author</p>
+        <p class="hero-eyebrow">◈ Information — Overview &amp; Architecture</p>
         <h1 class="hero-h1">PROJECT<br><em>STORMGOD</em></h1>
-        
-        <div class="cards" style="margin-top:40px;">
+
+        <div class="cards" style="margin-top:36px;">
             <div class="card" style="grid-column: 1 / -1;">
-                <div class="card-num">INFO_01</div>
+                <div class="card-num">ABOUT</div>
                 <div class="card-icon">◈</div>
-                <h3>About PROJECT STORMGOD <span style="font-family:'Space Grotesk'; font-size:12px; color:var(--c1);">v4.0.0</span></h3>
-                <p style="margin-bottom:20px;">Next-Generation Pokémon Selfbot Control Engine</p>
-                
-                <div style="font-family:'Space Grotesk'; font-size:14px; color:rgba(255,255,255,0.7); line-height:1.6; margin-bottom:20px;">
-                    PROJECT STORMGOD is an advanced web-driven selfbot control panel designed for research and educational purposes. Created, engineered, and maintained exclusively by <strong style="color:var(--c1);">rayzien</strong>.
+                <h3>About PROJECT STORMGOD</h3>
+                <p style="margin-bottom:16px; color:rgba(255,255,255,0.72); font-family:'Space Grotesk',sans-serif; font-size:14px; line-height:1.6;">
+                    A modular Discord media, utility, and automation framework with a plug-and-play cog system, real-time web dashboard, and optional Supabase cloud persistence — engineered by <strong style="color:var(--c1);">rayzien</strong>.
+                </p>
+
+                <div class="about-grid">
+                    <div class="about-box">
+                        <h4>🎵 Music Downloader</h4>
+                        <p>Direct download (<span class="about-code">.mdl</span>), real-time multi-source search (<span class="about-code">.msearch</span>), pagination (<span class="about-code">.ms n</span> / <span class="about-code">.mn p</span>), batch download (<span class="about-code">.ms 1 2 3 4</span>), and quality control (<span class="about-code">.mq show</span> / <span class="about-code">.mq set highest</span>).</p>
+                    </div>
+                    <div class="about-box">
+                        <h4>🎬 Video Downloader &amp; Extractor</h4>
+                        <p>Download videos from YouTube, TikTok, Instagram, X, Reddit, Twitch, Vimeo &amp; 1000+ sites (<span class="about-code">.vdl</span>, <span class="about-code">.vsearch</span>, <span class="about-code">.vs</span>, <span class="about-code">.vq</span>). Extract streams from any public webpage with <span class="about-code">.extract &lt;url&gt;</span> and <span class="about-code">.xdl &lt;num&gt;</span>.</p>
+                    </div>
+                    <div class="about-box">
+                        <h4>🧩 Plug-and-Play Cog System</h4>
+                        <p>Drop any <span class="about-code">.py</span> file into <span class="about-code">cogs/</span> to add commands and event hooks with zero core edits. Hot-load, reload, enable, disable, or scaffold cogs live with <span class="about-code">.cog</span>.</p>
+                    </div>
+                    <div class="about-box">
+                        <h4>💾 Saved Messages &amp; Liked Media</h4>
+                        <p>Reply to any message with <span class="about-code">.save</span> to store it in <span class="about-code">storm_saved_messages</span> (browse with <span class="about-code">.saved</span>). Keep favorite songs/videos in a separate <span class="about-code">storm_liked_media</span> DB using <span class="about-code">.like</span> / <span class="about-code">.liked</span>.</p>
+                    </div>
+                    <div class="about-box">
+                        <h4>🔎 User Finder &amp; Utilities</h4>
+                        <p>Search users by username, display name, or nickname in one server ID, <span class="about-code">this</span>, or <span class="about-code">all</span> servers via <span class="about-code">.suser</span>. Includes <span class="about-code">.snipe</span>, AFK auto-responder, custom phrases, emoji &amp; sticker managers.</p>
+                    </div>
+                    <div class="about-box">
+                        <h4>🖥️ Real-Time Dashboard &amp; Supabase</h4>
+                        <p>Live ASCII command terminal, connected accounts counter, media download stats, cogs counter, AFK &amp; custom phrases synced directly to Supabase <span class="about-code">storm_config</span> (RLS enabled) with local fallback.</p>
+                    </div>
                 </div>
 
-                <div style="border-left:2px solid var(--c1); padding-left:15px; margin-bottom:20px;">
-                    <div style="font-family:'Space Grotesk'; font-weight:700; color:var(--c1); margin-bottom:5px;">A-Z Feature List</div>
-                    <ul style="font-size:12px; color:rgba(255,255,255,0.7); margin-left: 20px; line-height:1.6; margin-bottom: 20px;">
-                        <li><strong>Acquisitions Gallery:</strong> View caught Pokémon cover cards instantly.</li>
-                        <li><strong>Auto-Spammer (Spawn Trigger):</strong> Periodically send automated text messages to trigger spawns.</li>
-                        <li><strong>Cloud-Native Deployment:</strong> 1-Click deploy on Render with Docker support.</li>
-                        <li><strong>Embedded AI Vision:</strong> Zero-latency local ONNX image classification without cloud dependencies.</li>
-                        <li><strong>Floating Navigation:</strong> Roman numeral bubbles to slide between panels.</li>
-                        <li><strong>Hint Fallback Mode:</strong> Triggers built-in solver if AI fails.</li>
-                        <li><strong>Multi-Channel Integrations:</strong> Cross-platform capability (Premium).</li>
-                        <li><strong>Real-Time Progress Flow:</strong> Visual stepper (Detected -> Sent Catch -> Caught).</li>
-                        <li><strong>System Control Panel:</strong> Glassmorphic dashboard styled in deep space hues.</li>
-                        <li><strong>Ultra-Fast Cooldowns:</strong> Simulate human typing (Premium).</li>
-                    </ul>
+                <div style="border-left:2px solid var(--c1); padding-left:15px; margin:22px 0;">
+                    <div style="font-family:'Space Grotesk',sans-serif; font-weight:700; color:var(--c1); margin-bottom:6px;">Included Plug-and-Play Cogs</div>
+                    <table class="about-table">
+                        <thead>
+                            <tr><th>Cog</th><th>Commands</th><th>Purpose</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr><td><span class="about-code">extract</span></td><td><span class="about-code">.extract</span>, <span class="about-code">.xdl</span></td><td>Extract downloadable/streamable video URLs from public websites</td></tr>
+                            <tr><td><span class="about-code">saved</span></td><td><span class="about-code">.save</span>, <span class="about-code">.saved</span></td><td>Save replied-to messages to Supabase / SQLite</td></tr>
+                            <tr><td><span class="about-code">likes</span></td><td><span class="about-code">.like</span>, <span class="about-code">.mlike</span>, <span class="about-code">.vlike</span>, <span class="about-code">.liked</span></td><td>Separate liked music &amp; videos database</td></tr>
+                            <tr><td><span class="about-code">suser</span></td><td><span class="about-code">.suser</span></td><td>Search users in a single server ID or across all servers</td></tr>
+                            <tr><td><span class="about-code">example</span></td><td><span class="about-code">.hello</span></td><td>Disabled starter template (<span class="about-code">.cog enable example</span>)</td></tr>
+                        </tbody>
+                    </table>
                 </div>
 
-                <div style="border-left:2px solid var(--c1); padding-left:15px; margin-bottom:20px;">
-                    <div style="font-family:'Space Grotesk'; font-weight:700; color:var(--c1); margin-bottom:5px;">How to Use</div>
-                    <ol style="font-size:12px; color:rgba(255,255,255,0.7); margin-left: 20px; line-height:1.6;">
-                        <li><strong>Configure Tokens:</strong> Navigate to the <em>Settings</em> tab and fill in your Discord Token and HuggingFace API Token (if using cloud AI).</li>
-                        <li><strong>Set the Channel:</strong> Open <em>config.txt</em> or use the web interface to define your target <code>target_channel</code> where the bot will operate.</li>
-                        <li><strong>Enable Features:</strong> Toggle <em>Catch Engine</em> and <em>Image Catching</em> in the main interface to start autonomous hunting.</li>
-                        <li><strong>Spammer (Optional):</strong> If you want to force spawns, enable the Spammer and adjust the interval delay.</li>
-                        <li><strong>Deployment:</strong> For 24/7 hosting, commit your updated <code>config.txt</code> to a private GitHub repo and use the 1-Click Deploy on Render.</li>
+                <div style="border-left:2px solid var(--c1); padding-left:15px; margin:22px 0;">
+                    <div style="font-family:'Space Grotesk',sans-serif; font-weight:700; color:var(--c1); margin-bottom:6px;">How to Use</div>
+                    <ol style="font-family:'Space Grotesk',sans-serif; font-size:12px; color:rgba(255,255,255,0.74); margin-left:18px; line-height:1.7;">
+                        <li><strong>Configure <span class="about-code">.env</span> (or Supabase):</strong> Keep your Discord token in <span class="about-code">.env</span> or store it inside Supabase <span class="about-code">storm_config</span>. All project tables use the <span class="about-code">storm_</span> prefix with Row Level Security enabled.</li>
+                        <li><strong>Manage Accounts:</strong> Open <em>Profiles</em>, click <strong>+ Add Account</strong>, paste a token to preview the live profile, and save/sync.</li>
+                        <li><strong>Customize AFK &amp; Phrases:</strong> Toggle AFK mode and manage keyword auto-reply phrases right from the <em>Home</em> dashboard — synced directly to Supabase.</li>
+                        <li><strong>Extend with Cogs:</strong> Run <span class="about-code">.cog create mycog</span> in Discord chat or drop a <span class="about-code">.py</span> file in <span class="about-code">cogs/</span> and run <span class="about-code">.cog reload all</span>.</li>
+                        <li><strong>View Saved Data:</strong> Open <em>Saved</em> to browse saved messages, downloaded music/video history, and liked media.</li>
                     </ol>
                 </div>
 
-                <div style="border-left:2px solid var(--c2); padding-left:15px; margin-bottom:20px;">
-                    <div style="font-family:'Space Grotesk'; font-weight:700; color:var(--c2); margin-bottom:5px;">Research Disclaimer</div>
-                    <p style="font-size:12px; color:rgba(255,255,255,0.5);">
-                        This program is distributed solely for testing API thresholds, automated UI interaction mechanics, and image recognition patterns. We are not responsible for any misuse, account bans, rules violations, or damages arising from the use of this software. Run completely at your own discretion.
+                <div style="border-left:2px solid var(--c2); padding-left:15px; margin-top:20px;">
+                    <div style="font-family:'Space Grotesk',sans-serif; font-weight:700; color:var(--c2); margin-bottom:4px;">Disclaimer</div>
+                    <p style="font-family:'Space Grotesk',sans-serif; font-size:12px; color:rgba(255,255,255,0.52); line-height:1.6;">
+                        Provided for educational and personal utility use. Never commit <span class="about-code">.env</span>, tokens, or API keys to public repositories. Users are responsible for complying with Discord's Terms of Service and applicable laws on third-party sites.
                     </p>
                 </div>
 
-                <div style="text-align:center; margin-top:30px; font-size:10px; color:rgba(255,255,255,0.3); border-top:1px solid rgba(255,255,255,0.1); padding-top:20px;">
-                    © 2026 PROJECT STORMGOD v4.0.0 • developed by rayzien • All rights reserved
+                <div style="text-align:center; margin-top:26px; font-family:'Space Grotesk',sans-serif; font-size:11px; color:rgba(255,255,255,0.38); border-top:1px solid rgba(255,255,255,0.1); padding-top:18px;">
+                    © 2026 PROJECT STORMGOD • developed by rayzien
                 </div>
             </div>
         </div>
@@ -102,13 +181,14 @@
             <div class="footer-logo">PROJECT STORMGOD</div>
             <ul class="footer-links">
                 <li><a href="/pages/index.html">◈ Home</a></li>
+                <li><a href="/pages/history.html">◉ Saved</a></li>
                 <li><a href="/pages/settings.html">⬡ Settings</a></li>
-                <li><a href="/pages/premium.html">◉ Premium</a></li>
+                <li><a href="/pages/profiles.html">◇ Profiles</a></li>
                 <li><a href="/pages/about.html">◎ About</a></li>
             </ul>
         </div>
         <div class="footer-bottom">
-            <p class="footer-copy">© 2025 PROJECT STORMGOD — dev by rayzien (v4.0.0)</p>
+            <p class="footer-copy">© 2026 PROJECT STORMGOD — dev by rayzien</p>
             <p class="footer-copy" id="bgCredit">Background: Engine Base</p>
         </div>
     </footer>
@@ -116,8 +196,8 @@
     <!-- Sidebar Menu Placeholder -->
     <div id="sidebar-placeholder"></div>
 
-    <script src="/common/common.js"></script>
-    <script src="/common/navigationbar.js"></script>
-    <script src="/common/menue.js"></script>
+    <script src="/common/common.js?v=6"></script>
+    <script src="/common/navigationbar.js?v=6"></script>
+    <script src="/common/menue.js?v=6"></script>
 </body>
 </html>

@@ -13,10 +13,9 @@ function renderNavigationBar() {
             <a href="/pages/index.html" class="logo">PROJECT STORMGOD</a>
             <ul class="nav-links">
                 <li><a href="/pages/index.html" data-symbol="◈">Home</a></li>
-                <li><a href="/pages/history.html" data-symbol="◉">Caught</a></li>
+                <li><a href="/pages/history.html" data-symbol="◉">Saved</a></li>
                 <li><a href="/pages/settings.html" data-symbol="◫">Settings</a></li>
                 <li><a href="/pages/profiles.html" data-symbol="◇">Profiles</a></li>
-                <li><a href="/pages/premium.html" data-symbol="◎">Premium</a></li>
             </ul>
             <div class="nav-right">
                 <button class="notif-btn" onclick="requestNotif()" title="Enable notifications">

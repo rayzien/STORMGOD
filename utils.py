@@ -21,11 +21,39 @@ def read_config():
                         config[key.strip()] = val.strip()
         except Exception:
             pass
+
+    # Overlay Supabase storm_config (tokens, API keys, settings) when enabled
+    try:
+        import supabase_db
+        if supabase_db.is_enabled():
+            remote = supabase_db.get_all_config()
+            for k, v in remote.items():
+                if v != "" or k not in config:
+                    config[k] = v
+        # Optional .env DISCORD_TOKEN takes precedence if the user chooses to keep it there
+        env_token = supabase_db.get_env_discord_token()
+        if env_token:
+            config["token"] = env_token
+    except Exception:
+        pass
+
     return config
 
 def write_config(config_dict):
     config_path = os.path.join(BASE_DIR, "config.txt")
-    current = read_config()
+    current = {}
+    if os.path.exists(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        current[k.strip()] = v.strip()
+        except Exception:
+            pass
     current.update(config_dict)
     try:
         with open(config_path, "w", encoding="utf-8") as f:
@@ -33,6 +61,14 @@ def write_config(config_dict):
                 f.write(f"{k}={v}\n")
     except Exception as e:
         print(f"[{PROJECT_NAME}] Config write error: {e}")
+
+    # Sync updated keys to Supabase storm_config when enabled
+    try:
+        import supabase_db
+        if supabase_db.is_enabled() and config_dict:
+            supabase_db.set_many_config(config_dict)
+    except Exception:
+        pass
 
 self_info_cache = {}
 
@@ -121,3 +157,25 @@ def send_image_to_discord(token, channel_id, file_path, content="", components=N
     except Exception as e:
         print(f"[{PROJECT_NAME}] send_image_to_discord exception: {e}")
         return False
+
+def send_file_to_discord(token, channel_id, file_path, content="", filename=None, timeout=120):
+    """
+    Uploads an arbitrary media file (audio/video/etc.) to a Discord channel.
+    Returns (success: bool, status_code: int, error_msg: str).
+    """
+    import requests, mimetypes
+    url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
+    headers = {"Authorization": token}
+    upload_name = filename or os.path.basename(file_path)
+    mime_type = mimetypes.guess_type(upload_name)[0] or "application/octet-stream"
+    try:
+        with open(file_path, "rb") as f:
+            files = {"file": (upload_name, f, mime_type)}
+            data = {"content": content} if content else {}
+            r = requests.post(url, headers=headers, files=files, data=data, timeout=timeout)
+            if r.status_code in [200, 201]:
+                return True, r.status_code, ""
+            return False, r.status_code, r.text[:240]
+    except Exception as e:
+        print(f"[{PROJECT_NAME}] send_file_to_discord exception: {e}")
+        return False, 0, str(e)

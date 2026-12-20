@@ -4,6 +4,8 @@ target/
 .venv
 __pycache__/
 config.txt
+downloads/
+data/
 *.onnx
   
  

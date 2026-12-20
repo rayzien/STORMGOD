@@ -3,9 +3,125 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>STORM GOD v4.0.0 — Event Execution History</title>
+    <title>STORM GOD — Saved Media &amp; Messages</title>
     <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Space+Grotesk:wght@300;400;700&family=Playfair+Display:ital,wght@0,400;0,900;1,400&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/common/style.css">
+    <style>
+        .saved-tabs {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 28px;
+        }
+        .saved-tab {
+            background: #000;
+            border: 1px solid rgba(255,255,255,0.14);
+            color: rgba(255,255,255,0.68);
+            font-family: 'Bebas Neue', sans-serif;
+            font-size: 16px;
+            letter-spacing: 1.4px;
+            text-transform: uppercase;
+            padding: 8px 18px;
+            border-radius: 2px;
+            cursor: pointer;
+            transition: all 0.25s;
+        }
+        .saved-tab:hover { border-color: var(--c1); color: #fff; }
+        .saved-tab.active {
+            background: var(--c1);
+            border-color: var(--c1);
+            color: #fff;
+        }
+        .saved-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+            gap: 1px;
+            background: rgba(255,255,255,0.08);
+            border: 1px solid rgba(255,255,255,0.08);
+            margin-top: 24px;
+        }
+        .saved-card {
+            background: #000;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            position: relative;
+            transition: background 0.25s;
+        }
+        .saved-card::before {
+            content: '';
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 2px;
+            background: var(--c1);
+            transform: scaleX(0);
+            transform-origin: left;
+            transition: transform 0.3s;
+        }
+        .saved-card:hover { background: rgba(255,255,255,0.04); }
+        .saved-card:hover::before { transform: scaleX(1); }
+        .saved-card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 11px;
+            color: rgba(255,255,255,0.45);
+        }
+        .saved-badge {
+            padding: 2px 8px;
+            border-radius: 2px;
+            font-weight: 700;
+            font-size: 10px;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            border: 1px solid rgba(255,255,255,0.2);
+            color: rgba(255,255,255,0.85);
+        }
+        .badge-msg { border-color: rgba(255,255,255,0.35); color: #fff; }
+        .badge-music { border-color: var(--c1); color: var(--c1); }
+        .badge-video { border-color: var(--c2); color: var(--c2); }
+        .badge-liked { background: var(--c1); border-color: var(--c1); color: #fff; }
+        .saved-title {
+            font-family: 'Space Grotesk', sans-serif;
+            font-weight: 700;
+            font-size: 14px;
+            color: #fff;
+            word-break: break-word;
+        }
+        .saved-body {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 12px;
+            color: rgba(255,255,255,0.58);
+            line-height: 1.5;
+            word-break: break-word;
+        }
+        .saved-meta {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 11px;
+            color: rgba(255,255,255,0.45);
+            margin-top: auto;
+            padding-top: 10px;
+            border-top: 1px solid rgba(255,255,255,0.08);
+            display: flex;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .saved-link { color: var(--c2); text-decoration: none; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
+        .saved-link:hover { text-decoration: underline; }
+        .saved-empty {
+            grid-column: 1 / -1;
+            padding: 48px 24px;
+            background: #000;
+            text-align: center;
+            color: rgba(255,255,255,0.45);
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 13px;
+            letter-spacing: 0.04em;
+        }
+    </style>
 </head>
 <body>
 
@@ -37,26 +153,28 @@
     <!-- SCROLL COUNTER -->
     <div class="scroll-counter"><span id="scrollPct">00</span>%</div>
 
-    <!-- ═══ HISTORY SECTION ═══ -->
+    <!-- ═══ SAVED MEDIA & MESSAGES SECTION ═══ -->
     <section id="hero">
-        <p class="hero-eyebrow">◈ Database — Execution History</p>
-        <h1 class="hero-h1">EXECUTION<br><em>LOGS & HISTORY</em></h1>
-        
-        <div style="margin-top:40px; display:flex; gap:16px;">
-            <input type="text" id="searchPokemon" placeholder="Search event logs..." style="flex:1;">
-            <select id="filterPokemon" style="flex:0.3;">
-                <option value="all">All Logs</option>
-                <option value="success">Successful Events</option>
-                <option value="failed">Failed / Alerts</option>
-            </select>
-            <button onclick="clearHistory()" style="background:var(--c1); color:#fff; font-family:'Bebas Neue', sans-serif; font-size:18px; padding:0 24px; border:none; border-radius:4px; cursor:pointer;">CLEAR HISTORY</button>
+        <p class="hero-eyebrow">◈ Vault — Saved Media, Downloads & Messages</p>
+        <h1 class="hero-h1">SAVED MEDIA<br><em>&amp; MESSAGES</em></h1>
+
+        <div class="saved-tabs" id="savedTabs">
+            <button class="saved-tab active" data-tab="all" onclick="setSavedTab('all')">All <span id="cnt-all">(0)</span></button>
+            <button class="saved-tab" data-tab="messages" onclick="setSavedTab('messages')">Messages <span id="cnt-msg">(0)</span></button>
+            <button class="saved-tab" data-tab="music" onclick="setSavedTab('music')">Music History <span id="cnt-music">(0)</span></button>
+            <button class="saved-tab" data-tab="video" onclick="setSavedTab('video')">Video History <span id="cnt-video">(0)</span></button>
+            <button class="saved-tab" data-tab="liked" onclick="setSavedTab('liked')">Liked Media <span id="cnt-liked">(0)</span></button>
         </div>
 
-        <div class="history-cards" id="catchesGallery">
-            <!-- Populated by common.js -->
+        <div style="margin-top:18px; display:flex; gap:12px;">
+            <input type="text" id="savedSearch" oninput="renderSavedVault()" placeholder="Search saved messages, downloaded music/videos, or liked items..." style="flex:1; margin-bottom:0;">
+            <button type="button" class="btn" onclick="loadSavedVault()">REFRESH</button>
+        </div>
+
+        <div class="saved-grid" id="savedVaultGrid">
+            <div class="saved-empty">[|] Loading saved media &amp; messages...</div>
         </div>
     </section>
-
 
     <!-- FOOTER -->
     <footer>
@@ -65,12 +183,11 @@
             <ul class="footer-links">
                 <li><a href="/pages/index.html">◈ Home</a></li>
                 <li><a href="/pages/settings.html">⬡ Settings</a></li>
-                <li><a href="/pages/premium.html">◉ Premium</a></li>
                 <li><a href="/pages/about.html">◎ About</a></li>
             </ul>
         </div>
         <div class="footer-bottom">
-            <p class="footer-copy">© 2025 PROJECT STORMGOD — dev by rayzien (v4.0.0)</p>
+            <p class="footer-copy">© 2026 PROJECT STORMGOD — dev by rayzien</p>
             <p class="footer-copy" id="bgCredit">Background: Engine Base</p>
         </div>
     </footer>
@@ -78,8 +195,146 @@
     <!-- Sidebar Menu Placeholder -->
     <div id="sidebar-placeholder"></div>
 
-    <script src="/common/common.js"></script>
-    <script src="/common/navigationbar.js"></script>
-    <script src="/common/menue.js"></script>
+    <script src="/common/common.js?v=6"></script>
+    <script src="/common/navigationbar.js?v=6"></script>
+    <script src="/common/menue.js?v=6"></script>
+    <script>
+        let vaultData = { messages: [], media: [], liked: [] };
+        let activeSavedTab = 'all';
+
+        function esc(s) {
+            return String(s || '').replace(/[&<>"']/g, ch => (
+                { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+            ));
+        }
+
+        function setSavedTab(tab) {
+            activeSavedTab = tab;
+            document.querySelectorAll('.saved-tab').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.tab === tab);
+            });
+            renderSavedVault();
+        }
+
+        async function loadSavedVault() {
+            try {
+                const [rMsg, rMedia, rLiked] = await Promise.all([
+                    fetch('/api/saved').then(r => r.ok ? r.json() : { items: [] }),
+                    fetch('/api/media/history').then(r => r.ok ? r.json() : { items: [] }),
+                    fetch('/api/likes').then(r => r.ok ? r.json() : { items: [] }),
+                ]);
+                vaultData.messages = Array.isArray(rMsg.items) ? rMsg.items : [];
+                vaultData.media = Array.isArray(rMedia.items) ? rMedia.items : [];
+                vaultData.liked = Array.isArray(rLiked.items) ? rLiked.items : [];
+                renderSavedVault();
+            } catch (e) {
+                const grid = document.getElementById('savedVaultGrid');
+                if (grid) grid.innerHTML = `<div class="saved-empty">[!] Failed to load saved data: ${esc(e)}</div>`;
+            }
+        }
+
+        function renderSavedVault() {
+            const musicItems = vaultData.media.filter(x => (x.media_type || 'music') === 'music');
+            const videoItems = vaultData.media.filter(x => x.media_type === 'video');
+
+            document.getElementById('cnt-msg').textContent = `(${vaultData.messages.length})`;
+            document.getElementById('cnt-music').textContent = `(${musicItems.length})`;
+            document.getElementById('cnt-video').textContent = `(${videoItems.length})`;
+            document.getElementById('cnt-liked').textContent = `(${vaultData.liked.length})`;
+            document.getElementById('cnt-all').textContent = `(${vaultData.messages.length + vaultData.media.length + vaultData.liked.length})`;
+
+            const q = (document.getElementById('savedSearch')?.value || '').trim().toLowerCase();
+            let cards = [];
+
+            if (activeSavedTab === 'all' || activeSavedTab === 'messages') {
+                vaultData.messages.forEach(m => {
+                    cards.push({
+                        kind: 'msg',
+                        time: m.saved_at || '',
+                        searchText: `${m.author_name} ${m.content} ${m.note}`.toLowerCase(),
+                        html: `
+                            <div class="saved-card">
+                                <div class="saved-card-top">
+                                    <span>#${esc(m.id)} · ${esc(m.saved_at)}</span>
+                                    <span class="saved-badge badge-msg">MESSAGE</span>
+                                </div>
+                                <div class="saved-title">${esc(m.author_name || 'Unknown')}</div>
+                                <div class="saved-body">${esc((m.content || '(attachment / embed)').slice(0, 220))}</div>
+                                ${m.note ? `<div class="saved-body" style="color:var(--c2);">Note: ${esc(m.note)}</div>` : ''}
+                                <div class="saved-meta">
+                                    <span>${esc(m.channel_id ? 'ch:' + m.channel_id.slice(-6) : 'saved')}</span>
+                                    ${m.jump_url ? `<a class="saved-link" href="${esc(m.jump_url)}" target="_blank" rel="noopener">Jump ↗</a>` : ''}
+                                </div>
+                            </div>`
+                    });
+                });
+            }
+
+            if (activeSavedTab === 'all' || activeSavedTab === 'music' || activeSavedTab === 'video') {
+                vaultData.media.forEach(item => {
+                    const mt = (item.media_type || 'music').toLowerCase();
+                    if (activeSavedTab === 'music' && mt !== 'music') return;
+                    if (activeSavedTab === 'video' && mt !== 'video') return;
+                    const badgeCls = mt === 'video' ? 'badge-video' : 'badge-music';
+                    cards.push({
+                        kind: mt,
+                        time: item.downloaded_at || '',
+                        searchText: `${item.title} ${item.uploader} ${item.source} ${item.quality} ${item.filename}`.toLowerCase(),
+                        html: `
+                            <div class="saved-card">
+                                <div class="saved-card-top">
+                                    <span>#${esc(item.id)} · ${esc(item.downloaded_at)}</span>
+                                    <span class="saved-badge ${badgeCls}">${mt === 'video' ? 'VIDEO DL' : 'MUSIC DL'}</span>
+                                </div>
+                                <div class="saved-title">${esc(item.title || item.filename || 'Untitled')}</div>
+                                <div class="saved-body">By: ${esc(item.uploader || 'Unknown')} · Source: ${esc(item.source || 'Web')}</div>
+                                <div class="saved-meta">
+                                    <span>${esc(item.quality || '')} · ${esc(item.duration_str || 'N/A')} · ${esc(item.size_str || '')}</span>
+                                    ${item.url ? `<a class="saved-link" href="${esc(item.url)}" target="_blank" rel="noopener">Open ↗</a>` : ''}
+                                </div>
+                            </div>`
+                    });
+                });
+            }
+
+            if (activeSavedTab === 'all' || activeSavedTab === 'liked') {
+                vaultData.liked.forEach(item => {
+                    const mt = (item.media_type || 'music').toUpperCase();
+                    cards.push({
+                        kind: 'liked',
+                        time: item.liked_at || '',
+                        searchText: `${item.title} ${item.uploader} ${item.source} ${item.note} ${mt}`.toLowerCase(),
+                        html: `
+                            <div class="saved-card">
+                                <div class="saved-card-top">
+                                    <span>#${esc(item.id)} · ${esc(item.liked_at)}</span>
+                                    <span class="saved-badge badge-liked">♥ LIKED ${mt}</span>
+                                </div>
+                                <div class="saved-title">${esc(item.title || item.url || 'Untitled')}</div>
+                                <div class="saved-body">By: ${esc(item.uploader || 'Unknown')} · Source: ${esc(item.source || 'Web')}</div>
+                                <div class="saved-meta">
+                                    <span>${esc(item.duration_str || 'N/A')}</span>
+                                    ${item.url ? `<a class="saved-link" href="${esc(item.url)}" target="_blank" rel="noopener">Open ↗</a>` : ''}
+                                </div>
+                            </div>`
+                    });
+                });
+            }
+
+            if (q) {
+                cards = cards.filter(c => c.searchText.includes(q));
+            }
+            cards.sort((a, b) => (b.time || '').localeCompare(a.time || ''));
+
+            const grid = document.getElementById('savedVaultGrid');
+            if (!cards.length) {
+                grid.innerHTML = `<div class="saved-empty">No items yet in this view.<br><br>Use <strong>.save</strong> (reply), <strong>.mdl / .vdl</strong> (downloads), or <strong>.like</strong> (favorites).</div>`;
+                return;
+            }
+            grid.innerHTML = cards.map(c => c.html).join('');
+        }
+
+        document.addEventListener('DOMContentLoaded', loadSavedVault);
+    </script>
 </body>
 </html>

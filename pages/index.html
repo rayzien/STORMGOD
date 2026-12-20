@@ -3,11 +3,97 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PROJECT STORMGOD v4.0.0 — Home</title>
+    <title>PROJECT STORMGOD — Home</title>
     <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Space+Grotesk:wght@300;400;700&family=Playfair+Display:ital,wght@0,400;0,900;1,400&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/common/style.css">
     <style>
-        body { overflow: hidden; } /* Disable scroll on homepage */
+        .sg-status-tag {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 10px;
+            border: 1px solid rgba(255,255,255,0.16);
+            background: rgba(255,255,255,0.03);
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: rgba(255,255,255,0.75);
+            white-space: nowrap;
+            border-radius: 2px;
+        }
+        .sg-dot {
+            display: inline-block;
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--c2);
+        }
+        .sg-terminal {
+            margin-top: 14px;
+            padding: 12px 14px;
+            background: rgba(255,255,255,0.02);
+            border: 1px solid rgba(255,255,255,0.1);
+            border-left: 2px solid var(--c1);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 12px;
+            line-height: 1.55;
+        }
+        .sg-tag {
+            padding: 2px 8px;
+            border: 1px solid rgba(255,255,255,0.15);
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            border-radius: 2px;
+            color: rgba(255,255,255,0.55);
+        }
+        .sg-afk-panel {
+            flex: 1;
+            min-width: 310px;
+            max-width: 440px;
+            padding: 24px 24px 20px;
+            background: #000;
+            border: 1px solid rgba(255,255,255,0.12);
+            border-top: 2px solid var(--c1);
+            z-index: 20;
+        }
+        .sg-afk-panel input[type="text"] {
+            margin-bottom: 0;
+            padding: 10px 12px;
+            font-size: 12px;
+        }
+        .sg-modal-backdrop {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.86);
+            backdrop-filter: blur(12px);
+            z-index: 999;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .sg-modal {
+            width: 100%;
+            max-width: 680px;
+            max-height: 84vh;
+            display: flex;
+            flex-direction: column;
+            background: #000;
+            border: 1px solid rgba(255,255,255,0.14);
+            border-top: 2px solid var(--c1);
+            overflow: hidden;
+        }
+        .sg-modal input[type="text"],
+        .sg-modal select {
+            margin-bottom: 0;
+            padding: 10px 12px;
+            font-size: 13px;
+        }
     </style>
 </head>
 <body>
@@ -19,8 +105,6 @@
             <div class="loader-bar"></div>
         </div>
     </div>
-
-
 
     <!-- BACKGROUNDS -->
     <div id="bg-wrap">
@@ -47,85 +131,130 @@
     <div class="scroll-counter"><span id="scrollPct">00</span>%</div>
 
     <!-- ═══ DASHBOARD SECTION ═══ -->
-    <section id="hero">
-        <div style="position:relative; margin-bottom:40px;">
-            <div>
+    <section id="hero" style="padding-top:110px;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-end; gap:32px; flex-wrap:wrap; margin-bottom:10px;">
+            <div style="flex:1; min-width:300px;">
                 <p class="hero-eyebrow">◈ Dashboard — Overview</p>
                 <h1 class="hero-h1" style="margin-bottom:0;">STORM GOD<br><em>ENGINE</em></h1>
-                <p id="hero-active-user" style="font-family:'Space Grotesk'; font-size:14px; color:var(--c2); margin-top:10px; font-weight:bold;">Active Listener: Loading...</p>
+                <p id="hero-active-user" style="font-family:'Space Grotesk',sans-serif; font-size:13px; color:var(--c2); margin-top:14px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase;">Active Listener: Loading...</p>
+                <div class="hero-cta" style="margin-top:20px;">
+                    <button type="button" id="open-suser-btn" class="btn" onclick="openUserSearchModal()">⌕ &nbsp;Search Users</button>
+                    <span style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.08em; text-transform:uppercase; color:rgba(255,255,255,0.4);">.suser &lt;server_id | all&gt; &lt;name&gt;</span>
+                </div>
             </div>
-            <div id="hero-img-container" style="width:384px; height:384px; position:absolute; right:10%; top:50%; transform:translateY(-50%); display:flex; flex-direction:column; justify-content:center; align-items:center; overflow:visible; transition:all 0.5s; pointer-events:none; z-index: 20;">
-                <div id="hero-stormgod-bg" style="position:absolute; width:280px; height:280px; border-radius:50%; background:radial-gradient(circle, rgba(0,243,255,0.25) 0%, rgba(138,43,226,0.15) 50%, rgba(0,0,0,0) 75%); border:1px solid rgba(0,243,255,0.3); filter:drop-shadow(0 0 25px rgba(0,243,255,0.4)); z-index:-1; transition:all 0.5s;"></div>
-                <img id="hero-detected-img" src="" style="max-width:85%; max-height:85%; object-fit:contain; display:none; transition: filter 0.5s;">
-                <div id="hero-detected-name" style="font-family:'Bebas Neue'; font-size:32px; color:var(--c1); text-shadow:0 0 20px rgba(0,0,0,0.8); margin-top:10px; text-transform:uppercase; letter-spacing:2px; display:none;"></div>
-                <div id="hero-rare-caught-container" style="margin-top:5px; font-family:'Space Grotesk'; font-size:13px; color:#ffd700; font-weight:700; background:rgba(0,0,0,0.6); padding:4px 12px; border-radius:20px; border:1px solid #ffd700; display:none;">
-                    ★ RARE LOGGED: <span id="hero-rare-count">0</span>
+
+            <!-- AFK System & Custom Phrases Panel (Supabase-synced) -->
+            <div id="afk-hero-box" class="sg-afk-panel">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px;">
+                    <div>
+                        <div style="font-family:'Bebas Neue',sans-serif; font-size:24px; letter-spacing:1.5px; color:#fff; line-height:1;">AFK <span style="color:var(--c2);">&amp;</span> CUSTOM PHRASES</div>
+                        <div id="afk-sync-badge" style="font-family:'Space Grotesk',sans-serif; font-size:10px; font-weight:700; letter-spacing:0.12em; text-transform:uppercase; color:var(--c2); margin-top:4px;">SYNCED: LOADING...</div>
+                    </div>
+                    <div class="toggle-switch" id="homeAfkSwitch" onclick="toggleHomeAFK()" title="Toggle DM AFK Auto-Responder"></div>
+                </div>
+
+                <div style="display:flex; gap:8px; margin-bottom:14px;">
+                    <input type="text" id="homeAfkMsg" placeholder="AFK DM reply message..." style="flex:1;">
+                    <button type="button" class="btn" style="padding:0 16px; font-size:14px;" onclick="saveHomeAfkMsg()">SAVE</button>
+                </div>
+
+                <div style="font-family:'Space Grotesk',sans-serif; font-size:10px; font-weight:700; letter-spacing:0.14em; color:rgba(255,255,255,0.5); margin-bottom:8px; text-transform:uppercase;">Custom Phrases — Trigger → Reply</div>
+                <div style="display:flex; gap:8px; margin-bottom:10px;">
+                    <input type="text" id="phraseTriggerInput" placeholder="trigger" style="flex:0.42;">
+                    <input type="text" id="phraseReplyInput" placeholder="auto reply..." style="flex:0.58;">
+                    <button type="button" class="btn btn-secondary" style="padding:0 14px; font-size:18px;" onclick="addCustomPhrase()">+</button>
+                </div>
+                <div id="custom-phrases-list" style="max-height:88px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; font-family:'Space Grotesk',sans-serif; font-size:12px; color:rgba(255,255,255,0.65);">
+                    <div style="color:rgba(255,255,255,0.35); font-size:11px; letter-spacing:0.06em; text-transform:uppercase;">No custom phrases yet</div>
                 </div>
             </div>
         </div>
-        
-        <div class="cards">
-            <!-- Detection Stepper -->
+
+        <div class="cards" style="margin-top:40px;">
+            <!-- Command Pipeline / Terminal ASCII Loader -->
             <div class="card">
                 <div class="card-num">SYS</div>
-                <div class="card-icon">◈</div>
-                <h3>HP Stepper / Real-Time Gate</h3>
-                
-                <div class="flow-container" style="margin-top:20px; margin-bottom:20px;">
-                    <div class="hp-bar-outer" style="background:rgba(255,255,255,0.1); height:4px; width:100%; position:relative;">
-                        <div class="hp-bar-inner" id="flow-bar" style="background:var(--c1); height:100%; width:0%; transition:width 0.5s;"></div>
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
+                    <div>
+                        <div class="card-icon">◈</div>
+                        <h3>Command Terminal / Gate</h3>
                     </div>
-                    <div class="hp-stepper-nodes" style="display:flex; justify-content:space-between; margin-top:-10px;">
-                        <div class="flow-node-wrapper" id="flow-node-1" style="width:16px; height:16px; background:var(--c3); border-radius:50%;"></div>
-                        <div class="flow-node-wrapper" id="flow-node-2" style="width:16px; height:16px; background:rgba(255,255,255,0.2); border-radius:50%;"></div>
-                        <div class="flow-node-wrapper" id="flow-node-3" style="width:16px; height:16px; background:rgba(255,255,255,0.2); border-radius:50%;"></div>
-                    </div>
-                    <div style="display:flex; justify-content:space-between; margin-top:5px; font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">
-                        <span>Detected</span>
-                        <span>Processed</span>
-                        <span>Executed</span>
+                    <div id="accounts-connected-badge" class="sg-status-tag" style="margin-top:4px;">
+                        <span id="accounts-avatar-stack" style="display:inline-flex; align-items:center;"></span>
+                        <span id="accounts-connected-dot" class="sg-dot"></span>
+                        <span id="accounts-connected-count">0 / 0</span> CONNECTED
                     </div>
                 </div>
-                <p id="flow-details" style="color:var(--c2); font-weight:700;">Awaiting Discord Gate Events...</p>
+
+                <div class="sg-terminal">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span id="ascii-spinner" style="color:var(--c1); font-weight:700;">[|]</span>
+                        <span id="ascii-bar" style="letter-spacing:0.5px; color:var(--c2);">[&gt;---------]</span>
+                        <span id="ascii-state" style="font-weight:700; color:var(--c2);">IDLE</span>
+                    </div>
+                    <div id="flow-details" style="margin-top:6px; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">&gt; awaiting commands...<span id="ascii-cursor">_</span></div>
+                    <div id="cmd-recent-list" style="margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.08); color:rgba(255,255,255,0.52); font-size:11px; max-height:76px; overflow:hidden;">
+                        <div>-- no commands executed yet --</div>
+                    </div>
+                </div>
             </div>
 
-            <!-- Metrics -->
+            <!-- Media Downloader Metrics -->
             <div class="card">
-                <div class="card-num">METRICS</div>
-                <div class="card-icon">⬡</div>
-                <h3>Acquisition Stats</h3>
-                <p id="stat-hf-model" style="margin-bottom:10px;">Model: loading...</p>
-                
+                <div class="card-num">MEDIA</div>
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
+                    <div>
+                        <div class="card-icon">⬡</div>
+                        <h3>Media Downloads</h3>
+                    </div>
+                    <div id="media-status-badge" class="sg-status-tag" style="margin-top:4px;">
+                        <span id="media-status-dot" class="sg-dot"></span>
+                        <span id="media-status-text">IDLE</span>
+                    </div>
+                </div>
+                <p id="media-last-title" style="margin-bottom:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">Status: Ready for .mdl / .vdl / .extract</p>
+
                 <div style="display:flex; justify-content:space-between; margin-top:10px;">
                     <div>
-                        <div style="color:var(--c1); font-weight:700; font-size:12px;">Successful</div>
-                        <div id="metric-success" style="font-family:'Bebas Neue'; font-size:40px; color:#fff;">0</div>
+                        <div style="color:var(--c1); font-weight:700; font-size:11px; letter-spacing:0.08em; text-transform:uppercase;">Music</div>
+                        <div id="metric-media-music" style="font-family:'Bebas Neue',sans-serif; font-size:40px; color:#fff;">0</div>
                     </div>
                     <div>
-                        <div style="color:var(--c2); font-weight:700; font-size:12px;">Failed/Fled</div>
-                        <div id="metric-failed" style="font-family:'Bebas Neue'; font-size:40px; color:#fff;">0</div>
+                        <div style="color:var(--c2); font-weight:700; font-size:11px; letter-spacing:0.08em; text-transform:uppercase;">Video</div>
+                        <div id="metric-media-video" style="font-family:'Bebas Neue',sans-serif; font-size:40px; color:#fff;">0</div>
                     </div>
                     <div>
-                        <div style="color:#ffd700; font-weight:700; font-size:12px;">Rare/Special</div>
-                        <div id="metric-rare" style="font-family:'Bebas Neue'; font-size:40px; color:#ffd700;">0</div>
+                        <div style="color:var(--c2); font-weight:700; font-size:11px; letter-spacing:0.08em; text-transform:uppercase;">Total</div>
+                        <div id="metric-media-total" style="font-family:'Bebas Neue',sans-serif; font-size:40px; color:var(--c2);">0</div>
                     </div>
                     <div>
-                        <div style="color:rgba(255,255,255,0.5); font-weight:700; font-size:12px;">Ratio</div>
-                        <div id="metric-ratio" style="font-family:'Bebas Neue'; font-size:40px; color:#fff;">0%</div>
+                        <div style="color:rgba(255,255,255,0.45); font-weight:700; font-size:11px; letter-spacing:0.08em; text-transform:uppercase;">Failed</div>
+                        <div id="metric-media-failed" style="font-family:'Bebas Neue',sans-serif; font-size:40px; color:#fff;">0</div>
                     </div>
                 </div>
             </div>
 
-            <!-- Credits Vault -->
+            <!-- Plug-and-Play Cogs Counter -->
             <div class="card">
-                <div class="card-num">VAULT</div>
-                <div class="card-icon">🪙</div>
-                <h3 style="color:#ffd700;">STORM GOD CREDITS</h3>
-                <p style="color:rgba(255,255,255,0.5); font-size:12px; margin-bottom:5px;">Auto-synced system metrics</p>
-                <div style="display:flex; align-items:baseline; margin-top:10px;">
-                    <div id="metric-pokecoins" style="font-family:'Bebas Neue'; font-size:48px; color:#ffd700; text-shadow:0 0 15px rgba(255,215,0,0.3);">0</div>
-                    <span style="font-size:14px; font-weight:700; color:rgba(255,255,255,0.7); margin-left:8px;">CREDITS</span>
+                <div class="card-num">COGS</div>
+                <div class="card-icon">◈</div>
+                <h3>Plug-and-Play Cogs</h3>
+                <p style="margin-bottom:12px;">Live modules loaded from cogs/</p>
+                <div style="display:flex; justify-content:space-between; margin-top:10px;">
+                    <div>
+                        <div style="color:var(--c1); font-weight:700; font-size:11px; letter-spacing:0.08em; text-transform:uppercase;">Total</div>
+                        <div id="metric-cogs-total" style="font-family:'Bebas Neue',sans-serif; font-size:40px; color:#fff;">0</div>
+                    </div>
+                    <div>
+                        <div style="color:var(--c2); font-weight:700; font-size:11px; letter-spacing:0.08em; text-transform:uppercase;">Loaded</div>
+                        <div id="metric-cogs-loaded" style="font-family:'Bebas Neue',sans-serif; font-size:40px; color:var(--c2);">0</div>
+                    </div>
+                    <div>
+                        <div style="color:rgba(255,255,255,0.45); font-weight:700; font-size:11px; letter-spacing:0.08em; text-transform:uppercase;">Off</div>
+                        <div id="metric-cogs-off" style="font-family:'Bebas Neue',sans-serif; font-size:40px; color:#fff;">0</div>
+                    </div>
                 </div>
+                <div id="cogs-pill-list" style="margin-top:10px; display:flex; flex-wrap:wrap; gap:6px;"></div>
             </div>
         </div>
     </section>
@@ -136,22 +265,55 @@
             <div class="footer-logo">PROJECT STORMGOD</div>
             <ul class="footer-links">
                 <li><a href="/pages/index.html">◈ Home</a></li>
+                <li><a href="/pages/history.html">◉ Saved</a></li>
                 <li><a href="/pages/settings.html">⬡ Settings</a></li>
-                <li><a href="/pages/premium.html">◉ Premium</a></li>
+                <li><a href="/pages/profiles.html">◇ Profiles</a></li>
                 <li><a href="/pages/about.html">◎ About</a></li>
             </ul>
         </div>
         <div class="footer-bottom">
-            <p class="footer-copy">© 2025 PROJECT STORMGOD — dev by rayzien (v4.0.0)</p>
+            <p class="footer-copy">© 2026 PROJECT STORMGOD — dev by rayzien</p>
             <p class="footer-copy" id="bgCredit">Background: Engine Base</p>
         </div>
     </footer>
 
+    <!-- User Search GUI Modal (.suser) -->
+    <div id="suser-modal" class="sg-modal-backdrop" onclick="if(event.target===this) closeUserSearchModal();">
+        <div class="sg-modal">
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:20px 24px; border-bottom:1px solid rgba(255,255,255,0.1);">
+                <div>
+                    <div style="font-family:'Bebas Neue',sans-serif; font-size:30px; letter-spacing:1.5px; color:#fff; line-height:1;">USER <span style="color:var(--c2);">FINDER</span></div>
+                    <div style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.08em; text-transform:uppercase; color:rgba(255,255,255,0.45); margin-top:4px;">Search by username, display name, or nickname (.suser)</div>
+                </div>
+                <button type="button" class="btn btn-ghost-dark" style="padding:6px 12px; font-size:14px;" onclick="closeUserSearchModal()">✕</button>
+            </div>
+
+            <div style="padding:18px 24px; border-bottom:1px solid rgba(255,255,255,0.08); display:flex; flex-direction:column; gap:10px;">
+                <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                    <select id="suser-scope-mode" onchange="toggleSuserScope()" style="width:auto; min-width:170px;">
+                        <option value="all" style="background:#000;">All Servers</option>
+                        <option value="server" style="background:#000;">Specific Server ID</option>
+                    </select>
+                    <input type="text" id="suser-server-id" placeholder="Server ID (e.g. 123456789012345678)" style="display:none; flex:1; min-width:200px;">
+                </div>
+                <div style="display:flex; gap:10px;">
+                    <input type="text" id="suser-query" placeholder="Enter username, display name, or nickname..." onkeydown="if(event.key==='Enter') runGuiUserSearch();" style="flex:1;">
+                    <button type="button" id="suser-submit-btn" class="btn" style="padding:0 22px;" onclick="runGuiUserSearch()">SEARCH</button>
+                </div>
+                <div id="suser-status-line" style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.06em; text-transform:uppercase; color:rgba(255,255,255,0.5);">Ready — choose scope and enter a name.</div>
+            </div>
+
+            <div id="suser-results" style="padding:18px 24px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; min-height:140px;">
+                <div style="text-align:center; padding:26px 12px; color:rgba(255,255,255,0.38); font-family:'Space Grotesk',sans-serif; font-size:12px; letter-spacing:0.08em; text-transform:uppercase;">Search results will appear here</div>
+            </div>
+        </div>
+    </div>
+
     <!-- Sidebar Menu Placeholder -->
     <div id="sidebar-placeholder"></div>
 
-    <script src="/common/common.js"></script>
-    <script src="/common/navigationbar.js"></script>
-    <script src="/common/menue.js"></script>
+    <script src="/common/common.js?v=6"></script>
+    <script src="/common/navigationbar.js?v=6"></script>
+    <script src="/common/menue.js?v=6"></script>
 </body>
 </html>

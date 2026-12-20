@@ -6,7 +6,66 @@ and specialized help card generation.
 import os
 import hashlib
 import requests as http_requests
+from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
+
+_AVATAR_CACHE = {}  # url -> PIL Image (RGBA)
+
+def _get_circular_avatar(url, size=34):
+    """Fetches/caches a profile avatar PNG and masks it into a clean circle."""
+    try:
+        raw_img = _AVATAR_CACHE.get(url)
+        if raw_img is None:
+            r = http_requests.get(url, timeout=4, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200:
+                return None
+            raw_img = Image.open(BytesIO(r.content)).convert("RGBA")
+            _AVATAR_CACHE[url] = raw_img
+
+        img = raw_img.resize((size, size), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (size, size), 0)
+        mdraw = ImageDraw.Draw(mask)
+        mdraw.ellipse((0, 0, size - 1, size - 1), fill=255)
+
+        out = Image.new("RGBA", (size + 4, size + 4), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(out)
+        odraw.ellipse((0, 0, size + 3, size + 3), fill=(16, 185, 129, 255))
+        out.paste(img, (2, 2), mask)
+        return out
+    except Exception:
+        return None
+
+
+def _draw_active_profile_circles(overlay, right_x, center_y, profiles=None):
+    """Draws active connected profiles as overlapping circular PNG avatars at top-right of card."""
+    if profiles is None:
+        profiles = []
+        try:
+            import web_server
+            profiles = list((web_server.ACCOUNTS_STATE or {}).get("accounts") or [])
+        except Exception:
+            profiles = []
+    if not profiles:
+        return 0
+
+    size = 34
+    overlap = 10
+    step = size + 4 - overlap
+    shown = profiles[:6]
+    total_w = size + 4 + step * (len(shown) - 1)
+    start_x = int(right_x - total_w)
+    top_y = int(center_y - (size + 4) // 2)
+
+    for idx, acc in enumerate(shown):
+        av_url = acc.get("avatar_url") or "https://cdn.discordapp.com/embed/avatars/0.png"
+        circ = _get_circular_avatar(av_url, size=size)
+        x = start_x + idx * step
+        if circ is not None:
+            overlay.paste(circ, (x, top_y), circ)
+        else:
+            d = ImageDraw.Draw(overlay)
+            d.ellipse((x, top_y, x + size + 3, top_y + size + 3), fill=(30, 35, 50, 255), outline=(16, 185, 129, 255), width=2)
+    return total_w
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGO_PATH = os.path.join(BASE_DIR, "logo.png")
@@ -34,6 +93,7 @@ CATEGORY_COLORS = {
     "core": ACCENT_CYAN,
     "farm": ACCENT_GREEN,
     "music": ACCENT_PURPLE,
+    "video": ACCENT_CYAN,
     "utility": ACCENT_GOLD,
     "sticker": (255, 140, 80, 255),
     "emoji": (255, 100, 200, 255),
@@ -224,12 +284,16 @@ def generate_glass_card(title, lines, output_filename="response.png"):
     # Title
     draw.text((cx0 + 60, cy0 + 24), title.upper(), fill=ACCENT_GOLD, font=font_title)
     
+    # Active profile circular PNG avatars on top-right of response card header
+    avatars_w = _draw_active_profile_circles(overlay, cx1 - 18, cy0 + header_h // 2 + 4)
+
     # Status badge
     from utils import read_config
     try:
         conf = read_config()
         if conf.get("catch_enabled", "true") == "true":
-            draw.text((cx1 - 240, cy0 + 28), "[STORMGOD ENGINE ACTIVE]", fill=ACCENT_CYAN, font=font_small)
+            badge_x = cx1 - 240 - (avatars_w + 12 if avatars_w else 0)
+            draw.text((badge_x, cy0 + 28), "[STORMGOD ENGINE ACTIVE]", fill=ACCENT_CYAN, font=font_small)
     except Exception:
         pass
 

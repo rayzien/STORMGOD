@@ -57,18 +57,35 @@ COMMANDS_DOC = {
         "title": "YT-DLP MUSIC SYSTEM",
         "tag": "[MUSIC]",
         "icon": "♫",
-        "description": "YouTube music search, player & voice channel stream controls",
+        "description": "Multi-source music downloader, search, player & VC stream controls",
         "commands": {
-            "msearch": ("Search YouTube music tracks via yt-dlp.", ".msearch <song / artist>"),
-            "mselect": ("Select and queue a track from search results.", ".mselect <track_number>"),
+            "mdl": ("Direct download music from YT or other supported sites.", ".mdl <url or query>"),
+            "msearch": ("Search music in real time (supports sc:, yt:, bil:, dm:).", ".msearch <song / artist>"),
+            "ms / mn": ("Turn pages (n/p) or download 1 / multiple tracks.", ".ms [n | p | 1 2 3 4 | 1-4]"),
+            "mq": ("Show all music quality presets or set active quality.", ".mq [show | set highest]"),
             "mplay / play": ("Extract and queue YouTube audio track.", ".mplay <song name or URL>"),
             "vcmusic": ("Extract direct voice channel audio stream.", ".vcmusic <song name or URL>"),
             "vcvideo": ("Inspect voice video stream codecs & resolutions.", ".vcvideo <query or URL>"),
-            "mquality": ("View or change audio extraction quality.", ".mquality [best|high|medium|low]"),
             "minfo": ("Inspect track technical specs & codecs.", ".minfo <song name or URL>"),
             "mqueue": ("Display active playlist and queued tracks.", ".mqueue"),
             "mstop": ("Halt music engine and clear channel queue.", ".mstop"),
-            "skip": ("Skip currently playing track.", ".skip")
+            "skip": ("Skip currently playing track.", ".skip"),
+            "like / mlike": ("Like a song or video into separate liked DB.", ".like [music|video] <url or query> | .like last"),
+            "liked / mliked": ("Browse, search, download, or delete liked items.", ".liked [all|music|video|search <q>|dl <id>|del <id>]")
+        }
+    },
+    "video": {
+        "title": "VIDEO DOWNLOADER",
+        "tag": "[VIDEO]",
+        "icon": "▶",
+        "description": "Multi-source video downloader & web extractor (YT, TikTok, IG, X & 1000+ sites)",
+        "commands": {
+            "vdl": ("Direct download video from YT or other supported sites.", ".vdl <url or query>"),
+            "vsearch": ("Search videos in real time (supports yt:, bil:, dm:).", ".vsearch <query>"),
+            "vs / vn": ("Turn pages (n/p) or download 1 / multiple videos.", ".vs [n | p | 1 2 3 4 | 1-4]"),
+            "vq": ("Show all video quality presets or set active quality.", ".vq [show | set highest]"),
+            "extract": ("Extract downloadable/streamable video URLs from any public website.", ".extract <url | dl <n> | audio <n> | raw <n> | n | p>"),
+            "xdl": ("Shortcut to download stream(s) from the last .extract list.", ".xdl <num> [num2 ...]")
         }
     },
     "utility": {
@@ -80,6 +97,7 @@ COMMANDS_DOC = {
             "afk": ("Toggle AFK mode or set away message.", ".afk [on <msg> | off | status]"),
             "snipe": ("Retrieve the last deleted message in current channel.", ".snipe [index]"),
             "autoreply": ("Manage keyword auto-responder triggers.", ".autoreply [add <kw> = <resp> | list | remove]"),
+            "suser": ("Search users by username/name in one server ID or all servers.", ".suser <server_id | this | all> <name>"),
             "donate": ("View STORM GOD developer support & donation info.", ".donate")
         }
     },
@@ -105,6 +123,17 @@ COMMANDS_DOC = {
             "elist": ("List all custom emojis across your servers.", ".elist [page]"),
             "esearch": ("Search emojis by name fragment.", ".esearch <query>")
         }
+    },
+    "cogs": {
+        "title": "PLUG-IN COGS",
+        "tag": "[COGS]",
+        "icon": "🧩",
+        "description": "Hot-reloadable plug-and-play cog system manager",
+        "commands": {
+            "cog": ("List, info, load, unload, reload, enable, disable or create cogs.", ".cog [list|info|load|unload|reload|enable|disable|create]"),
+            "save": ("Reply to a message to save its full content to SQLite DB.", ".save [optional note]"),
+            "saved": ("Browse, view, search, or delete saved messages.", ".saved [list <p> | <id> | search <q> | del <id>]")
+        }
     }
 }
 
@@ -127,12 +156,15 @@ COMMAND_SUGGESTIONS = {
     "user": "uid",
     "buy": "premium",
     "upgrade": "premium",
-    "song": "mplay",
-    "audio": "mplay",
+    "song": "mdl",
+    "audio": "mdl",
+    "mdownload": "mdl",
+    "vdownload": "vdl",
     "m": "mplay",
     "searchm": "msearch",
+    "searchv": "vsearch",
     "vc": "vcmusic",
-    "video": "vcvideo",
+    "video": "vdl",
     "away": "afk",
     "snip": "snipe",
     "ar": "autoreply",
@@ -141,7 +173,20 @@ COMMAND_SUGGESTIONS = {
     "emoji": "e",
     "emote": "e",
     "stickers": "c",
-    "collection": "c"
+    "collection": "c",
+    "plugin": "cog",
+    "plugins": "cog",
+    "cogs": "cog",
+    "saves": "saved",
+    "vextract": "extract",
+    "ext": "extract",
+    "stream": "extract",
+    "mquality": "mq",
+    "vquality": "vq",
+    "finduser": "suser",
+    "searchuser": "suser",
+    "favs": "liked",
+    "favorites": "liked"
 }
 
 
@@ -154,9 +199,19 @@ def get_help_manifest(prefix, query=None):
     prefix = prefix or "."
     query = query.strip().lower() if query else ""
 
+    # Merge dynamically loaded plug-and-play cog categories
+    all_docs = dict(COMMANDS_DOC)
+    try:
+        from cog_manager import get_cog_manager
+        for cog_key, cog_doc in get_cog_manager().get_help_categories().items():
+            if cog_key not in all_docs:
+                all_docs[cog_key] = cog_doc
+    except Exception:
+        pass
+
     # Category-specific help
-    if query in COMMANDS_DOC:
-        cat_data = COMMANDS_DOC[query]
+    if query in all_docs:
+        cat_data = all_docs[query]
         lines = [
             f"{cat_data['icon']}  {cat_data['title']}",
             f"    {cat_data['description']}",
@@ -194,8 +249,8 @@ def get_help_manifest(prefix, query=None):
         return lines, cat_data["title"], "\n".join(text_lines), components
 
     # Main help overview — show ALL categories with command counts
-    categories = list(COMMANDS_DOC.keys())
-    total_commands = sum(len(cat["commands"]) for cat in COMMANDS_DOC.values())
+    categories = list(all_docs.keys())
+    total_commands = sum(len(cat["commands"]) for cat in all_docs.values())
     
     lines = [
         "STORM GOD — COMMAND CENTER",
@@ -205,7 +260,7 @@ def get_help_manifest(prefix, query=None):
     ]
     
     for cat_key in categories:
-        cat = COMMANDS_DOC[cat_key]
+        cat = all_docs[cat_key]
         cmd_count = len(cat["commands"])
         lines.append(f"{cat['icon']}  {cat['title']}  [{cmd_count} cmds]")
         lines.append(f"    {cat['description']}")
@@ -223,7 +278,7 @@ def get_help_manifest(prefix, query=None):
 
     text_msg = f"**[ STORM GOD — COMMAND CENTER ]**\n"
     for cat_key in categories:
-        cat = COMMANDS_DOC[cat_key]
+        cat = all_docs[cat_key]
         text_msg += f"• {cat['icon']} **{cat['title']}**: `{prefix}help {cat_key}`\n"
     text_msg += f"\n*{total_commands} commands — Use `{prefix}help <category>` for details.*"
 
@@ -232,7 +287,7 @@ def get_help_manifest(prefix, query=None):
     row = []
     styles = [1, 1, 1, 1, 3, 3, 4, 4]  # Varied button colors
     for i, cat_key in enumerate(categories):
-        cat = COMMANDS_DOC[cat_key]
+        cat = all_docs[cat_key]
         row.append({
             "type": 2,
             "style": styles[i % len(styles)],

@@ -166,9 +166,498 @@ function connectWebSocket() {
             if (pEl) {
                 pEl.textContent = parseInt(frame.data || 0).toLocaleString();
             }
+        } else if (frame.type === 'accounts_status') {
+            updateConnectedAccountsUI(frame.data);
+        } else if (frame.type === 'media_stats') {
+            updateMediaStatsUI(frame.data);
+        } else if (frame.type === 'cmd_activity') {
+            updateCmdActivityUI(frame.data);
         }
     };
 }
+
+let cmdActivityState = { status: 'IDLE', current: '', author: '', time: '', history: [] };
+let asciiTick = 0;
+
+function _escapeHtml(str) {
+    return String(str || '').replace(/[&<>"']/g, ch => (
+        { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+    ));
+}
+
+function updateCmdActivityUI(data) {
+    if (!data) return;
+    cmdActivityState = data;
+    const stateEl = document.getElementById('ascii-state');
+    const detailsEl = document.getElementById('flow-details');
+    const listEl = document.getElementById('cmd-recent-list');
+    const st = String(data.status || 'IDLE').toUpperCase();
+
+    if (stateEl) {
+        stateEl.textContent = st === 'PROCESSING' ? 'EXEC' : st;
+        stateEl.style.color = st === 'PROCESSING'
+            ? 'var(--c2)'
+            : st === 'ERROR'
+                ? 'var(--c1)'
+                : st === 'DONE'
+                    ? '#fff'
+                    : 'var(--c2)';
+    }
+
+    if (detailsEl) {
+        const cur = data.current || '';
+        const auth = data.author ? ` (${data.author})` : '';
+        if (st === 'PROCESSING' && cur) {
+            detailsEl.innerHTML = `&gt; running: ${_escapeHtml(cur)}${_escapeHtml(auth)}<span id="ascii-cursor">_</span>`;
+        } else if (cur) {
+            const tag = st === 'ERROR' ? 'failed' : 'last';
+            detailsEl.innerHTML = `&gt; ${tag}: ${_escapeHtml(cur)}${_escapeHtml(auth)}<span id="ascii-cursor">_</span>`;
+        } else {
+            detailsEl.innerHTML = `&gt; awaiting commands...<span id="ascii-cursor">_</span>`;
+        }
+    }
+
+    if (listEl) {
+        const hist = Array.isArray(data.history) ? data.history : [];
+        if (!hist.length) {
+            listEl.innerHTML = '<div>-- no commands executed yet --</div>';
+        } else {
+            listEl.innerHTML = hist.slice(0, 4).map(item => {
+                const ist = String(item.status || 'DONE').toUpperCase();
+                const tag = ist === 'PROCESSING' ? '[..]' : ist === 'ERROR' ? '[!!]' : '[OK]';
+                const color = ist === 'PROCESSING' ? 'var(--c2)' : ist === 'ERROR' ? 'var(--c1)' : '#fff';
+                const t = item.time ? `${_escapeHtml(item.time)} ` : '';
+                const au = item.author ? ` · ${_escapeHtml(item.author)}` : '';
+                return `<div style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"><span style="color:${color}; font-weight:700;">${tag}</span> ${t}<span style="color:#fff;">${_escapeHtml(item.cmd)}</span>${au}</div>`;
+            }).join('');
+        }
+    }
+}
+
+function tickAsciiLoader() {
+    const spinEl = document.getElementById('ascii-spinner');
+    const barEl = document.getElementById('ascii-bar');
+    const cursorEl = document.getElementById('ascii-cursor');
+    if (!spinEl || !barEl) return;
+
+    const frames = ['|', '/', '-', '\\'];
+    const st = String(cmdActivityState.status || 'IDLE').toUpperCase();
+    asciiTick = (asciiTick + 1) % 10000;
+
+    if (st === 'PROCESSING') {
+        spinEl.textContent = `[${frames[asciiTick % frames.length]}]`;
+        spinEl.style.color = 'var(--c2)';
+        const pos = asciiTick % 10;
+        let bar = '';
+        for (let i = 0; i < 10; i++) {
+            bar += (i === pos || i === (pos + 9) % 10) ? '#' : '=';
+        }
+        barEl.textContent = `[${bar}]`;
+        barEl.style.color = 'var(--c1)';
+    } else if (st === 'ERROR') {
+        spinEl.textContent = '[!]';
+        spinEl.style.color = 'var(--c1)';
+        barEl.textContent = '[xxxx------]';
+        barEl.style.color = 'var(--c1)';
+    } else if (st === 'DONE') {
+        spinEl.textContent = '[*]';
+        spinEl.style.color = '#fff';
+        barEl.textContent = '[##########]';
+        barEl.style.color = 'var(--c2)';
+    } else {
+        spinEl.textContent = `[${frames[Math.floor(asciiTick / 2) % frames.length]}]`;
+        spinEl.style.color = 'var(--c1)';
+        const width = 10;
+        const cycle = (width - 1) * 2;
+        const idx = asciiTick % cycle;
+        const pos = idx < width ? idx : cycle - idx;
+        let bar = '';
+        for (let i = 0; i < width; i++) {
+            bar += i === pos ? '>' : '-';
+        }
+        barEl.textContent = `[${bar}]`;
+        barEl.style.color = 'var(--c2)';
+    }
+
+    if (cursorEl) {
+        cursorEl.style.opacity = (Math.floor(asciiTick / 3) % 2 === 0) ? '1' : '0';
+    }
+}
+
+setInterval(tickAsciiLoader, 120);
+
+function updateMediaStatsUI(stats) {
+    if (!stats) return;
+    const mEl = document.getElementById('metric-media-music');
+    const vEl = document.getElementById('metric-media-video');
+    const tEl = document.getElementById('metric-media-total');
+    const fEl = document.getElementById('metric-media-failed');
+    const sText = document.getElementById('media-status-text');
+    const sDot = document.getElementById('media-status-dot');
+    const sBadge = document.getElementById('media-status-badge');
+    const lastEl = document.getElementById('media-last-title');
+
+    if (mEl) mEl.textContent = Number(stats.music || 0);
+    if (vEl) vEl.textContent = Number(stats.video || 0);
+    if (tEl) tEl.textContent = Number(stats.total || 0);
+    if (fEl) fEl.textContent = Number(stats.failed || 0);
+
+    const status = String(stats.status || 'IDLE').toUpperCase();
+    const active = Number(stats.active || 0);
+    if (sText) {
+        sText.textContent = active > 0 ? `DOWNLOADING (${active})` : status;
+    }
+    if (sDot && sBadge) {
+        if (active > 0 || status === 'DOWNLOADING') {
+            sDot.style.background = 'var(--c2)';
+            sBadge.style.borderColor = 'var(--c2)';
+            sBadge.style.color = 'var(--c2)';
+        } else if (status === 'ERROR') {
+            sDot.style.background = 'var(--c1)';
+            sBadge.style.borderColor = 'var(--c1)';
+            sBadge.style.color = 'var(--c1)';
+        } else {
+            sDot.style.background = '#00e676';
+            sBadge.style.borderColor = 'rgba(255,255,255,0.22)';
+            sBadge.style.color = '#fff';
+        }
+    }
+    if (lastEl) {
+        if (stats.last_title) {
+            lastEl.textContent = active > 0
+                ? `Downloading: ${stats.last_title}`
+                : `Last: ${stats.last_title}`;
+        } else {
+            lastEl.textContent = 'Status: Ready for .mdl / .vdl / .extract';
+        }
+    }
+}
+
+function updateConnectedAccountsUI(status) {
+    const countEl = document.getElementById('accounts-connected-count');
+    const dotEl = document.getElementById('accounts-connected-dot');
+    const badgeEl = document.getElementById('accounts-connected-badge');
+    if (!countEl || !status) return;
+
+    const connected = Number(status.connected || 0);
+    const configured = Number(status.configured || 0);
+    countEl.textContent = `${connected} / ${configured}`;
+
+    if (dotEl && badgeEl) {
+        if (connected > 0) {
+            dotEl.style.background = '#00e676';
+            badgeEl.style.borderColor = 'rgba(255,255,255,0.35)';
+            badgeEl.style.color = '#fff';
+        } else if (configured > 0) {
+            dotEl.style.background = 'var(--c2)';
+            badgeEl.style.borderColor = 'var(--c2)';
+            badgeEl.style.color = 'var(--c2)';
+        } else {
+            dotEl.style.background = 'rgba(255,255,255,0.35)';
+            badgeEl.style.borderColor = 'rgba(255,255,255,0.16)';
+            badgeEl.style.color = 'rgba(255,255,255,0.6)';
+        }
+    }
+
+    const list = Array.isArray(status.accounts) ? status.accounts : [];
+    const stackEl = document.getElementById('accounts-avatar-stack');
+    if (stackEl) {
+        stackEl.innerHTML = list.slice(0, 6).map((a, i) => {
+            const url = a.avatar_url || 'https://cdn.discordapp.com/embed/avatars/0.png';
+            const ml = i === 0 ? '0' : '-8px';
+            return `<img src="${_escapeHtml(url)}" alt="${_escapeHtml(a.username || 'Account')}" title="${_escapeHtml(a.username || a.id || 'Account')}" style="width:20px; height:20px; border-radius:50%; object-fit:cover; border:2px solid #00e676; margin-left:${ml}; background:#000;" onerror="this.src='https://cdn.discordapp.com/embed/avatars/0.png'">`;
+        }).join('');
+    }
+    if (badgeEl) {
+        badgeEl.title = list.length
+            ? `Connected: ${list.map(a => a.username || a.id || 'Account').join(', ')}`
+            : `${connected} connected of ${configured} configured`;
+    }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    fetch('/api/accounts')
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data) updateConnectedAccountsUI(data); })
+        .catch(() => {});
+    fetch('/api/media')
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data) updateMediaStatsUI(data); })
+        .catch(() => {});
+    fetch('/api/commands')
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data) updateCmdActivityUI(data); })
+        .catch(() => {});
+    loadCogsSummary();
+    loadAfkPanel();
+});
+
+let homeAfkState = { afk_enabled: false, afk_msg: '', custom_phrases: [], backend: 'local' };
+
+async function loadCogsSummary() {
+    const totalEl = document.getElementById('metric-cogs-total');
+    if (!totalEl) return;
+    try {
+        const r = await fetch('/api/cogs');
+        if (!r.ok) return;
+        const d = await r.json();
+        totalEl.textContent = Number(d.total || 0);
+        const lEl = document.getElementById('metric-cogs-loaded');
+        const oEl = document.getElementById('metric-cogs-off');
+        const listEl = document.getElementById('cogs-pill-list');
+        if (lEl) lEl.textContent = Number(d.loaded || 0);
+        if (oEl) oEl.textContent = Number((d.disabled || 0) + (d.unloaded || 0) + (d.error || 0));
+        if (listEl && Array.isArray(d.cogs)) {
+            listEl.innerHTML = d.cogs.map(c => {
+                const ok = c.status === 'LOADED';
+                const col = ok ? '#fff' : (c.status === 'ERROR' ? 'var(--c1)' : 'rgba(255,255,255,0.4)');
+                const bdr = ok ? 'var(--c2)' : (c.status === 'ERROR' ? 'var(--c1)' : 'rgba(255,255,255,0.14)');
+                return `<span class="sg-tag" style="border-color:${bdr}; color:${col};">${_escapeHtml(c.name)}</span>`;
+            }).join('');
+        }
+    } catch (_) {}
+}
+
+async function loadAfkPanel() {
+    if (!document.getElementById('afk-hero-box')) return;
+    try {
+        const r = await fetch('/api/afk');
+        if (!r.ok) return;
+        homeAfkState = await r.json();
+        renderAfkPanel();
+    } catch (_) {}
+}
+
+function renderAfkPanel() {
+    const sw = document.getElementById('homeAfkSwitch');
+    const msgInput = document.getElementById('homeAfkMsg');
+    const badge = document.getElementById('afk-sync-badge');
+    const listEl = document.getElementById('custom-phrases-list');
+    if (sw) sw.className = 'toggle-switch' + (homeAfkState.afk_enabled ? ' active' : '');
+    if (msgInput && document.activeElement !== msgInput) msgInput.value = homeAfkState.afk_msg || '';
+    if (badge) {
+        const isSb = homeAfkState.backend === 'supabase';
+        badge.textContent = `SYNCED: ${isSb ? 'SUPABASE (storm_config)' : 'LOCAL'}`;
+        badge.style.color = isSb ? 'var(--c2)' : 'rgba(255,255,255,0.5)';
+    }
+    if (listEl) {
+        const items = Array.isArray(homeAfkState.custom_phrases) ? homeAfkState.custom_phrases : [];
+        if (!items.length) {
+            listEl.innerHTML = '<div style="color:rgba(255,255,255,0.35); font-size:11px; letter-spacing:0.06em; text-transform:uppercase;">No custom phrases yet</div>';
+        } else {
+            listEl.innerHTML = items.map((it, idx) => `
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; padding:5px 8px; background:rgba(255,255,255,0.03); border-left:2px solid var(--c1);">
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><strong style="color:var(--c2);">${_escapeHtml(it.phrase)}</strong> → ${_escapeHtml(it.reply)}</span>
+                    <button type="button" onclick="deleteCustomPhrase(${idx})" style="background:none; border:none; color:var(--c1); cursor:pointer; font-size:12px;">✕</button>
+                </div>`).join('');
+        }
+    }
+}
+
+async function _persistAfkState(patch) {
+    Object.assign(homeAfkState, patch);
+    renderAfkPanel();
+    try {
+        const r = await fetch('/api/afk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+        });
+        if (r.ok) {
+            const d = await r.json();
+            homeAfkState.backend = d.backend || homeAfkState.backend;
+            renderAfkPanel();
+            showToast('SAVED', `Synced to ${homeAfkState.backend === 'supabase' ? 'Supabase' : 'local config'}.`);
+        }
+    } catch (e) {
+        showToast('ERROR', `Failed to save AFK settings: ${e}`);
+    }
+}
+
+function toggleHomeAFK() {
+    _persistAfkState({ afk_enabled: !homeAfkState.afk_enabled });
+}
+
+function saveHomeAfkMsg() {
+    const val = (document.getElementById('homeAfkMsg')?.value || '').trim();
+    _persistAfkState({ afk_msg: val });
+}
+
+function addCustomPhrase() {
+    const tEl = document.getElementById('phraseTriggerInput');
+    const rEl = document.getElementById('phraseReplyInput');
+    const phrase = (tEl?.value || '').trim();
+    const reply = (rEl?.value || '').trim();
+    if (!phrase || !reply) {
+        showToast('ERROR', 'Enter both a trigger phrase and reply.');
+        return;
+    }
+    const next = [...(homeAfkState.custom_phrases || []), { phrase, reply }];
+    if (tEl) tEl.value = '';
+    if (rEl) rEl.value = '';
+    _persistAfkState({ custom_phrases: next });
+}
+
+function deleteCustomPhrase(idx) {
+    const next = (homeAfkState.custom_phrases || []).filter((_, i) => i !== idx);
+    _persistAfkState({ custom_phrases: next });
+}
+
+/* ══ HOME USER SEARCH GUI (.suser) ══ */
+let _suserSpinTimer = null;
+
+function openUserSearchModal() {
+    const modal = document.getElementById('suser-modal');
+    if (!modal) return;
+    modal.style.display = 'flex';
+    const qInput = document.getElementById('suser-query');
+    if (qInput) setTimeout(() => qInput.focus(), 40);
+}
+
+function closeUserSearchModal() {
+    const modal = document.getElementById('suser-modal');
+    if (modal) modal.style.display = 'none';
+    if (_suserSpinTimer) {
+        clearInterval(_suserSpinTimer);
+        _suserSpinTimer = null;
+    }
+}
+
+function toggleSuserScope() {
+    const mode = document.getElementById('suser-scope-mode')?.value || 'all';
+    const sid = document.getElementById('suser-server-id');
+    if (sid) sid.style.display = mode === 'server' ? 'block' : 'none';
+}
+
+function copyTextValue(val, btn) {
+    const text = String(val || '');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+    }
+    if (btn) {
+        const orig = btn.textContent;
+        btn.textContent = 'COPIED';
+        setTimeout(() => { btn.textContent = orig; }, 1200);
+    }
+    showToast('COPIED', text);
+}
+
+async function runGuiUserSearch() {
+    const mode = document.getElementById('suser-scope-mode')?.value || 'all';
+    const serverId = (document.getElementById('suser-server-id')?.value || '').trim();
+    const query = (document.getElementById('suser-query')?.value || '').trim();
+    const statusEl = document.getElementById('suser-status-line');
+    const resultsEl = document.getElementById('suser-results');
+    const submitBtn = document.getElementById('suser-submit-btn');
+
+    if (!query) {
+        if (statusEl) {
+            statusEl.textContent = '[!] Enter a username, display name, or nickname.';
+            statusEl.style.color = 'var(--c2)';
+        }
+        return;
+    }
+
+    const scope = mode === 'server' ? serverId : 'all';
+    if (mode === 'server' && !/^\d+$/.test(scope)) {
+        if (statusEl) {
+            statusEl.textContent = '[!] Enter a valid numeric Discord server ID.';
+            statusEl.style.color = 'var(--c1)';
+        }
+        return;
+    }
+
+    if (submitBtn) submitBtn.disabled = true;
+    const frames = ['|', '/', '-', '\\'];
+    let tick = 0;
+    if (_suserSpinTimer) clearInterval(_suserSpinTimer);
+    if (statusEl) {
+        statusEl.style.color = 'var(--c2)';
+        statusEl.textContent = `[${frames[0]}] Searching ${scope === 'all' ? 'all servers' : 'server ' + scope} for "${query}"...`;
+    }
+    if (resultsEl) {
+        resultsEl.innerHTML = `<div style="text-align:center; padding:26px 12px; color:var(--c2); font-family:'Space Grotesk',sans-serif; font-size:12px; letter-spacing:0.08em; text-transform:uppercase;">[|] Querying Discord members...</div>`;
+    }
+    _suserSpinTimer = setInterval(() => {
+        tick++;
+        const ch = frames[tick % frames.length];
+        if (statusEl) statusEl.textContent = `[${ch}] Searching ${scope === 'all' ? 'all servers' : 'server ' + scope} for "${query}"...`;
+    }, 120);
+
+    try {
+        const res = await fetch(`/api/suser?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(query)}`);
+        const data = await res.json();
+        clearInterval(_suserSpinTimer);
+        _suserSpinTimer = null;
+
+        if (!res.ok || !data.ok) {
+            if (statusEl) {
+                statusEl.style.color = 'var(--c1)';
+                statusEl.textContent = `[!] ${data.error || 'Search failed'}`;
+            }
+            if (resultsEl) {
+                resultsEl.innerHTML = `<div style="text-align:center; padding:24px 12px; color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">${_escapeHtml(data.error || 'Search failed.')}</div>`;
+            }
+            return;
+        }
+
+        const list = Array.isArray(data.results) ? data.results : [];
+        if (statusEl) {
+            statusEl.style.color = list.length ? '#fff' : 'var(--c2)';
+            statusEl.textContent = `[*] ${data.total} match(es) in ${data.scope}${data.errors ? ` (${data.errors} error(s))` : ''}`;
+        }
+
+        if (!list.length) {
+            if (resultsEl) {
+                resultsEl.innerHTML = `<div style="text-align:center; padding:24px 12px; color:rgba(255,255,255,0.45); font-family:'Space Grotesk',sans-serif; font-size:12px;">No users matched "${_escapeHtml(query)}".</div>`;
+            }
+            return;
+        }
+
+        if (resultsEl) {
+            resultsEl.innerHTML = list.map((u, idx) => {
+                const display = u.global_name || u.username || 'Unknown';
+                const botBadge = u.bot ? '<span class="sg-tag" style="margin-left:6px; border-color:var(--c2); color:var(--c2);">BOT</span>' : '';
+                const serversHtml = (u.servers || []).map(s => {
+                    const nick = s.nick ? ` · nick: ${_escapeHtml(s.nick)}` : '';
+                    return `<span class="sg-tag">${_escapeHtml(s.name)} [${_escapeHtml(s.id)}]${nick}</span>`;
+                }).join(' ');
+                const safeId = _escapeHtml(u.id);
+                return `
+                    <div style="padding:12px 14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1); border-left:2px solid var(--c1); display:flex; flex-direction:column; gap:8px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                            <div>
+                                <span style="font-family:'Space Grotesk',sans-serif; font-size:11px; color:rgba(255,255,255,0.4); margin-right:6px;">#${idx + 1}</span>
+                                <span style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:14px; color:#fff;">${_escapeHtml(display)}</span>${botBadge}
+                                <span style="font-family:'Space Grotesk',sans-serif; font-size:12px; color:var(--c2); margin-left:6px;">${_escapeHtml(u.handle)}</span>
+                            </div>
+                            <button type="button" class="btn btn-ghost-dark" style="padding:4px 10px; font-size:11px;" data-copy="${safeId}" onclick="copyTextValue(this.dataset.copy, this)">COPY ID: ${safeId}</button>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:5px;">${serversHtml}</div>
+                    </div>`;
+            }).join('');
+        }
+    } catch (err) {
+        clearInterval(_suserSpinTimer);
+        _suserSpinTimer = null;
+        if (statusEl) {
+            statusEl.style.color = 'var(--c1)';
+            statusEl.textContent = `[!] Request error: ${err.message || err}`;
+        }
+        if (resultsEl) {
+            resultsEl.innerHTML = `<div style="text-align:center; padding:24px 12px; color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">${_escapeHtml(err.message || String(err))}</div>`;
+        }
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
+    }
+}
+
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        const modal = document.getElementById('suser-modal');
+        if (modal && modal.style.display === 'flex') closeUserSearchModal();
+    }
+});
 
 function handleEngineState(state, imageUrl) {
     const imgEl = document.getElementById('hero-detected-img');
@@ -777,8 +1266,10 @@ async function loadDiscordServers(inputId, containerId, token = '') {
                 loadedGuilds = data;
                 renderServersUI();
             } else {
-                container.innerHTML = '<div style="font-size:12px; color:#ff3333;">Failed to load servers. Check Token.</div>';
+                container.innerHTML = `<div style="font-size:12px; color:#ff3333;">Failed to load servers: ${_escapeHtml(data.error || 'Check Token.')}</div>`;
             }
+        } else {
+            container.innerHTML = `<div style="font-size:12px; color:#ff3333;">Failed to load servers (HTTP ${r.status}).</div>`;
         }
     } catch (e) {
         container.innerHTML = '<div style="font-size:12px; color:#ff3333;">Error fetching servers.</div>';
@@ -861,8 +1352,12 @@ async function loadGuildChannels(guildId) {
                         </div>
                     `;
                 });
-                cContainer.innerHTML = html;
+                cContainer.innerHTML = html || '<span style="font-size:12px; color:rgba(255,255,255,0.4);">No text channels found.</span>';
+            } else {
+                cContainer.innerHTML = `<span style="font-size:12px; color:#ff3333;">${_escapeHtml(data.error || 'Failed to load channels.')}</span>`;
             }
+        } else {
+            cContainer.innerHTML = `<span style="font-size:12px; color:#ff3333;">Failed to load channels (HTTP ${r.status}).</span>`;
         }
     } catch (e) {
         cContainer.innerHTML = '<span style="font-size:12px; color:#ff3333;">Failed</span>';
@@ -1039,22 +1534,25 @@ function showEditAccountForm(idx, isNew = false) {
     const container = document.getElementById('profiles-container');
     const tKey = idx === 1 ? 'token' : 'token2';
     const cKey = idx === 1 ? 'pokemon_channel' : 'pokemon_channel2';
-    const aKey = idx === 1 ? 'afk_msg1' : 'afk_msg2';
     
     const currentToken = isNew ? '' : (localConfig[tKey] || '');
     const currentChannels = isNew ? '' : (localConfig[cKey] || '');
-    const currentAfk = isNew ? '' : (localConfig[aKey] || '');
 
     const html = `
     <div class="card" style="grid-column: 1/-1;">
-        <div class="card-num">EDIT_${idx}</div>
+        <div class="card-num">${isNew ? 'NEW_' : 'EDIT_'}${idx}</div>
         <div class="card-icon">${idx === 1 ? '◈' : '◎'}</div>
         <h3 style="color:${idx === 1 ? 'var(--c1)' : 'var(--c2)'};">${isNew ? 'Add' : 'Edit'} Account ${idx}</h3>
         
         <div class="form-group">
             <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:rgba(255,255,255,0.7);">Discord Token</label>
-            <input type="text" id="edit_token_${idx}" value="${currentToken}" placeholder="Paste Discord token here">
+            <div style="display:flex; gap:10px;">
+                <input type="text" id="edit_token_${idx}" value="${currentToken}" placeholder="Paste Discord token here" oninput="debouncedPreviewAccount(${idx})" style="flex:1;">
+                <button type="button" class="btn btn-ghost-dark" style="white-space:nowrap;" onclick="previewEditAccountProfile(${idx})">Load Profile</button>
+            </div>
         </div>
+
+        <div id="edit_profile_preview_${idx}" style="margin-top:14px; min-height:44px;"></div>
 
         <div class="form-group" style="margin-top:20px;">
             <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:rgba(255,255,255,0.7);">Target Channels</label>
@@ -1063,18 +1561,28 @@ function showEditAccountForm(idx, isNew = false) {
             <div id="edit_servers_container_${idx}" style="margin-top:10px; max-height:250px; overflow-y:auto; border:1px solid rgba(255,255,255,0.1); padding:10px; border-radius:4px; display:none; flex-direction:column; gap:10px;"></div>
         </div>
 
-        <div class="form-group" style="margin-top:20px;">
-            <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:rgba(255,255,255,0.7);">AFK Message</label>
-            <textarea id="edit_afk_${idx}" rows="3" style="width:100%; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); color:#fff; padding:12px 16px; font-family:'Space Grotesk'; font-size:14px; resize:none; outline:none; caret-color:var(--c1);" placeholder="I'm currently away.">${currentAfk}</textarea>
-        </div>
-
         <div style="display:flex; gap:15px; margin-top:25px;">
-            <button type="button" class="btn" style="flex:1;" onclick="saveAccountForm(${idx})">Save Account</button>
+            <button type="button" class="btn" style="flex:1;" onclick="saveAccountForm(${idx})">Save &amp; Sync Account</button>
             <button type="button" class="btn btn-ghost-dark" style="flex:1;" onclick="renderDynamicProfiles()">Cancel</button>
         </div>
     </div>`;
 
     container.innerHTML = html;
+    if (currentToken && currentToken.trim()) {
+        fetchAndInjectProfileData(currentToken.trim(), `edit_profile_preview_${idx}`);
+    }
+}
+
+let _profilePreviewTimer = null;
+function debouncedPreviewAccount(idx) {
+    clearTimeout(_profilePreviewTimer);
+    _profilePreviewTimer = setTimeout(() => previewEditAccountProfile(idx), 450);
+}
+
+function previewEditAccountProfile(idx) {
+    const tokenInput = document.getElementById(`edit_token_${idx}`);
+    const val = tokenInput ? tokenInput.value.trim() : '';
+    fetchAndInjectProfileData(val, `edit_profile_preview_${idx}`);
 }
 
 function loadDiscordServersForEdit(idx) {
@@ -1090,12 +1598,10 @@ async function saveAccountForm(idx) {
     playSound('click');
     const tKey = idx === 1 ? 'token' : 'token2';
     const cKey = idx === 1 ? 'pokemon_channel' : 'pokemon_channel2';
-    const aKey = idx === 1 ? 'afk_msg1' : 'afk_msg2';
     const sKey = idx === 1 ? 'token_status' : 'token_status2';
 
     const tokenVal = document.getElementById(`edit_token_${idx}`).value.trim();
     const channelsVal = document.getElementById(`edit_channels_${idx}`).value.trim();
-    const afkVal = document.getElementById(`edit_afk_${idx}`).value;
 
     if (!tokenVal) {
         showToast('ERROR', 'Token cannot be empty.');
@@ -1110,13 +1616,12 @@ async function saveAccountForm(idx) {
 
     localConfig[tKey] = tokenVal;
     localConfig[cKey] = channelsVal;
-    localConfig[aKey] = afkVal;
     
     // Ensure status is enabled by default for new accounts
     if (!localConfig[sKey]) localConfig[sKey] = 'enabled';
 
     await pushConfig();
-    showToast('SAVED', `Account ${idx} configuration saved.`);
+    showToast('SAVED', `Account ${idx} synced to config & Supabase.`);
     
     // Clear edit form and return to cards view
     const container = document.getElementById('profiles-container');

@@ -8,50 +8,42 @@ import re
 import subprocess
 import json
 
-# Per-user last music search cache: (channel_id, author_id) -> list of result dicts
+from .media_engine import (
+    DEFAULT_PER_PAGE,
+    DEFAULT_SEARCH_COUNT,
+    MUSIC_QUALITY_PRESETS,
+    SUPPORTED_SITES_SUMMARY,
+    format_duration,
+    format_search_page,
+    format_views,
+    get_quality_preset,
+    get_search_session,
+    handle_quality_command,
+    parse_selection_tokens,
+    perform_media_search,
+    save_search_session,
+    start_download_job,
+)
+
+# Per-user last music search cache (kept for compatibility; synced with media_engine)
 LAST_MUSIC_SEARCH = {}
 
 # Per-channel music queue: channel_id -> {'queue': [], 'current': None, 'status': 'idle'}
 MUSIC_QUEUE = {}
 
+# Backwards-compatible mapping including new 'highest' and 'flac' presets
 QUALITY_SETTINGS = {
+    "highest": {"label": "Highest (320 kbps MP3)", "format": "bestaudio/best", "bitrate": "320k"},
     "best": {"label": "Best / Lossless (320kbps)", "format": "bestaudio/best", "bitrate": "320k"},
     "320k": {"label": "320 kbps (Ultra High)", "format": "bestaudio/best", "bitrate": "320k"},
+    "flac": {"label": "Lossless (FLAC)", "format": "bestaudio/best", "bitrate": "lossless"},
     "high": {"label": "High Quality (192kbps)", "format": "bestaudio[ext=m4a]/bestaudio/best", "bitrate": "192k"},
     "192k": {"label": "192 kbps (Standard High)", "format": "bestaudio/best", "bitrate": "192k"},
     "medium": {"label": "Medium Quality (128kbps)", "format": "bestaudio[abr<=160]/bestaudio/best", "bitrate": "128k"},
     "128k": {"label": "128 kbps (Standard)", "format": "bestaudio[abr<=160]/bestaudio/best", "bitrate": "128k"},
     "low": {"label": "Low Quality / Data Saver (64kbps)", "format": "worstaudio/bestaudio[abr<=96]/best", "bitrate": "64k"},
-    "64k": {"label": "64 kbps (Low)", "format": "worstaudio/bestaudio[abr<=96]/best", "bitrate": "64k"}
+    "64k": {"label": "64 kbps (Low)", "format": "worstaudio/bestaudio[abr<=96]/best", "bitrate": "64k"},
 }
-
-def format_duration(seconds):
-    if not seconds:
-        return "N/A"
-    try:
-        sec = int(seconds)
-        mins, s = divmod(sec, 60)
-        hrs, mins = divmod(mins, 60)
-        if hrs > 0:
-            return f"{hrs}:{mins:02d}:{s:02d}"
-        return f"{mins}:{s:02d}"
-    except Exception:
-        return "N/A"
-
-def format_views(views):
-    if not views:
-        return "N/A"
-    try:
-        v = int(views)
-        if v >= 1_000_000_000:
-            return f"{v / 1_000_000_000:.1f}B"
-        if v >= 1_000_000:
-            return f"{v / 1_000_000:.1f}M"
-        if v >= 1_000:
-            return f"{v / 1_000:.1f}K"
-        return str(v)
-    except Exception:
-        return "N/A"
 
 def perform_yt_music_search(query, max_results=10):
     """
@@ -235,143 +227,207 @@ def extract_audio_info(url_or_query, quality="high"):
 
 # --- Text Command Handlers ---
 
-def handle_music_search(bot, token, channel_id, args, state, author_id):
+def handle_music_download(bot, token, channel_id, args, state, author_id):
     """
-    Text Command: .msearch <query> [page]
-    Searches YouTube for tracks using yt-dlp and lists results for text-based selection.
+    Text Command: .mdl <url or song query>
+    Direct downloads music from YouTube or any yt-dlp supported site using active music quality.
     """
     prefix = state.get("prefix", ".")
-    query = ""
-    page = 1
+    if len(args) < 2:
+        lines = [
+            "MUSIC DIRECT DOWNLOADER",
+            "──────────────────────────────────────────",
+            f"Syntax: {prefix}mdl <url or song name>",
+            "Examples:",
+            f"  {prefix}mdl https://youtu.be/dQw4w9WgXcQ",
+            f"  {prefix}mdl https://soundcloud.com/artist/track",
+            f"  {prefix}mdl lofi hip hop beats",
+            "──────────────────────────────────────────",
+            f"Search: {prefix}msearch <query> | Quality: {prefix}mq show",
+            "Sites: YouTube, SoundCloud, Bandcamp, TikTok, X, etc.",
+        ]
+        text_msg = (
+            f"🎵 **[ MUSIC DIRECT DOWNLOADER ]**\n"
+            f"• Usage: `{prefix}mdl <url or song query>`\n"
+            f"• Supported: {SUPPORTED_SITES_SUMMARY}\n"
+            f"• Search first: `{prefix}msearch <query>`\n"
+            f"• Quality: `{prefix}mq show` | `{prefix}mq set highest`"
+        )
+        return lines, "MUSIC DOWNLOADER GUIDE", text_msg
 
-    if len(args) > 1:
-        if len(args) > 2 and args[-1].isdigit():
-            page = int(args[-1])
-            query = " ".join(args[1:-1]).strip()
-        elif len(args) == 2 and args[1].isdigit():
-            page = int(args[1])
-            query = ""
-        else:
-            query = " ".join(args[1:]).strip()
-            page = 1
+    target = " ".join(args[1:]).strip()
+    quality = state.get("music_quality", "high")
+    return start_download_job(
+        bot=bot,
+        token=token,
+        channel_id=channel_id,
+        items=[{"target": target, "title": target}],
+        media_type="music",
+        quality=quality,
+        prefix=prefix,
+    )
+
+
+def handle_music_search(bot, token, channel_id, args, state, author_id):
+    """
+    Text Command: .msearch <query>
+    Real-time multi-source music search returning paginated 1, 2, 3, 4... results.
+    Supports site prefixes: sc:<query>, yt:<query>, bil:<query>, dm:<query>, or playlist URLs.
+    """
+    prefix = state.get("prefix", ".")
+    query = " ".join(args[1:]).strip() if len(args) > 1 else ""
 
     if not query:
         lines = [
             "YT-DLP MUSIC SEARCH ENGINE",
             "──────────────────────────────────────────",
-            f"Syntax: {prefix}msearch <song / artist query> [page]",
-            f"Select: {prefix}mselect <1-10>",
-            "Examples:",
-            f"  {prefix}msearch lofi beats",
-            f"  {prefix}msearch alan walker faded",
-            f"  {prefix}mselect 1",
+            f"Syntax: {prefix}msearch <song / artist query>",
+            f"Pages:  {prefix}ms n (next) | {prefix}ms p / {prefix}mn p (prev)",
+            f"Select: {prefix}ms 1  OR  {prefix}ms 1 2 3 4  OR  1-4",
+            f"Direct: {prefix}mdl <url>",
+            "Site Prefixes: yt:  sc:  bil:  dm:  (or playlist URL)",
             "──────────────────────────────────────────",
-            "Quality: Set quality via .mquality <best|high|medium|low>"
+            f"Quality: {prefix}mq show | {prefix}mq set highest",
         ]
         text_msg = (
-            f"**[ YT-DLP MUSIC SEARCH ENGINE ]**\n"
-            f"Search YouTube music tracks directly using text commands.\n\n"
-            f"**Usage:**\n"
-            f"- `{prefix}msearch <song / artist query>` — Search YouTube music\n"
-            f"- `{prefix}mselect <number>` — Select & play track from search results\n"
-            f"- `{prefix}mquality <best|high|medium|low>` — Change audio quality setting"
+            f"🎵 **[ MUSIC SEARCH ENGINE ]**\n"
+            f"• `{prefix}msearch <query>` — Search YouTube (or `sc:<query>` for SoundCloud)\n"
+            f"• `{prefix}ms n` / `{prefix}ms p` (or `{prefix}mn p`) — Next / Previous page\n"
+            f"• `{prefix}ms 1` or `{prefix}ms 1 2 3 4` or `{prefix}ms 1-4` — Download track(s)\n"
+            f"• `{prefix}mdl <url>` — Direct download from {SUPPORTED_SITES_SUMMARY}\n"
+            f"• `{prefix}mq show` / `{prefix}mq set highest` — Manage audio quality"
         )
-        return lines, "MUSIC SEARCH ENGINE GUIDE", text_msg
+        return lines, "MUSIC SEARCH GUIDE", text_msg
 
-    results = perform_yt_music_search(query, max_results=10)
+    results, clean_query, source_label = perform_media_search(query, max_results=DEFAULT_SEARCH_COUNT)
     if not results:
         lines = [
-            f"Music Search: \"{query[:25]}\"",
+            f"Music Search: \"{clean_query[:28]}\"",
+            f"Source: {source_label}",
             "──────────────────────────────────────────",
             "Status: NO MUSIC RESULTS FOUND",
-            "Try adjusting your song name or artist query."
+            "Try another query or prefix (e.g. sc:<query>).",
         ]
-        text_msg = f"❌ No music tracks found on YouTube for `{query}`. Try refining your query."
+        text_msg = f"❌ No music found on `{source_label}` for `{clean_query}`."
         return lines, "MUSIC SEARCH FAILED", text_msg
 
-    # Save to user's search session cache for .mselect command
     LAST_MUSIC_SEARCH[(channel_id, author_id)] = results
+    session = save_search_session(
+        media_type="music",
+        channel_id=channel_id,
+        author_id=author_id,
+        query=clean_query,
+        source=source_label,
+        results=results,
+        per_page=DEFAULT_PER_PAGE,
+    )
+    return format_search_page(session, prefix, media_type="music")
 
-    total_results = len(results)
-    per_page = 5
-    total_pages = max(1, math.ceil(total_results / per_page))
-    page = max(1, min(page, total_pages))
-
-    start_idx = (page - 1) * per_page
-    end_idx = start_idx + per_page
-    page_items = results[start_idx:end_idx]
-
-    lines = [
-        f"Search: \"{query[:25]}\" | Tracks: {total_results}",
-        f"Page: {page}/{total_pages} | yt-dlp Music Engine",
-        "──────────────────────────────────────────"
-    ]
-    for idx, item in enumerate(page_items, start=start_idx + 1):
-        lines.append(f"{idx}. {item['title'][:38]}")
-        lines.append(f"   By: {item['uploader'][:20]} | Dur: {item['duration_str']}")
-
-    lines.append("──────────────────────────────────────────")
-    lines.append(f"Select track: {prefix}mselect <1-{total_results}>")
-
-    text_lines = [
-        f"🎵 **[ YT-DLP MUSIC SEARCH — \"{query}\" ]**",
-        f"Found **{total_results}** tracks on YouTube (Page **{page}/{total_pages}**):\n"
-    ]
-    for idx, item in enumerate(page_items, start=start_idx + 1):
-        text_lines.append(
-            f"**{idx}. [{item['title']}]({item['url']})**\n"
-            f"> 👤 **Artist:** `{item['uploader']}` | ⏱️ **Duration:** `{item['duration_str']}` | 👁️ **Views:** `{item['views_str']}`"
-        )
-
-    text_lines.append(f"\n💡 **To Play a Track:** Type `{prefix}mselect <number>` (e.g. `{prefix}mselect 1`) or `{prefix}mplay <url>`.")
-    text_msg = "\n".join(text_lines)
-
-    return lines, f"MUSIC SEARCH: \"{query[:20].upper()}\"", text_msg
 
 def handle_music_select(bot, token, channel_id, args, state, author_id):
     """
-    Text Command: .mselect <number>
-    Selects a track from the user's last .msearch results and queues/plays it.
+    Text Commands:
+      .ms n / .ms next                  -> next page
+      .ms p / .ms prev / .mn p          -> previous page
+      .ms page <num>                    -> jump to page
+      .ms <1> [2 3 4 ...] / <1-4>       -> download one or multiple tracks from last search
     """
     prefix = state.get("prefix", ".")
-    if len(args) < 2 or not args[1].isdigit():
+    if len(args) < 2:
         lines = [
-            "MUSIC TRACK SELECTION",
+            "MUSIC SELECT & PAGINATION",
             "──────────────────────────────────────────",
-            f"Syntax: {prefix}mselect <track_number>",
-            "Example:",
-            f"  {prefix}mselect 1",
+            f"Next Page: {prefix}ms n",
+            f"Prev Page: {prefix}ms p  (or {prefix}mn p)",
+            f"Download:  {prefix}ms 1  |  {prefix}ms 1 2 3 4  |  {prefix}ms 1-4",
             "──────────────────────────────────────────",
-            f"Run {prefix}msearch <query> first to search songs."
+            f"Run {prefix}msearch <query> first to load results.",
         ]
-        text_msg = f"⚠️ Please specify a track number to select. Usage: `{prefix}mselect <1-10>`"
-        return lines, "MUSIC SELECT ERROR", text_msg
+        text_msg = (
+            f"Usage:\n"
+            f"• `{prefix}ms n` / `{prefix}ms p` (or `{prefix}mn p`) — Turn pages\n"
+            f"• `{prefix}ms 1` or `{prefix}ms 1 2 3 4` or `{prefix}ms 1-4` — Download track(s)"
+        )
+        return lines, "MUSIC SELECT GUIDE", text_msg
 
-    idx = int(args[1]) - 1
-    last_results = LAST_MUSIC_SEARCH.get((channel_id, author_id))
-    if not last_results:
+    session = get_search_session("music", channel_id, author_id)
+    if not session or not session.get("results"):
         lines = [
             "MUSIC SELECT EXPIRED",
             "──────────────────────────────────────────",
-            "No active search session found.",
-            f"Run {prefix}msearch <query> first to search tracks."
+            "No active music search session found.",
+            f"Run {prefix}msearch <query> first.",
         ]
-        text_msg = f"❌ No recent music search found. Please search for music first using `{prefix}msearch <query>`."
+        text_msg = f"❌ No active music search session. Run `{prefix}msearch <query>` first."
         return lines, "NO SEARCH SESSION", text_msg
 
-    if idx < 0 or idx >= len(last_results):
-        lines = [
-            "INVALID TRACK NUMBER",
-            "──────────────────────────────────────────",
-            f"Selected track #{idx + 1} is out of range.",
-            f"Valid range: 1 to {len(last_results)}"
-        ]
-        text_msg = f"⚠️ Invalid selection #{idx + 1}. Please choose a number between 1 and {len(last_results)}."
-        return lines, "INVALID TRACK INDEX", text_msg
+    results = session["results"]
+    total_pages = max(1, math.ceil(len(results) / session.get("per_page", DEFAULT_PER_PAGE)))
+    sub = args[1].lower()
 
-    selected = last_results[idx]
-    # Play selected track using handle_music_play logic
-    return handle_music_play(bot, token, channel_id, [prefix + "mplay", selected['url']], state, author_id)
+    # Pagination: next
+    if sub in ("n", "next", ">"):
+        if session["page"] >= total_pages:
+            lines = [
+                f"Already on last page ({session['page']}/{total_pages}).",
+                f"Use {prefix}ms p or {prefix}mn p to go back.",
+                f"Or download: {prefix}ms 1 2 3",
+            ]
+            return lines, "LAST PAGE", f"ℹ️ Already on the last page (**{session['page']}/{total_pages}**)."
+        session["page"] += 1
+        return format_search_page(session, prefix, media_type="music")
+
+    # Pagination: previous
+    if sub in ("p", "prev", "previous", "<", "back"):
+        if session["page"] <= 1:
+            lines = [
+                f"Already on first page (1/{total_pages}).",
+                f"Use {prefix}ms n to go forward.",
+                f"Or download: {prefix}ms 1 2 3",
+            ]
+            return lines, "FIRST PAGE", f"ℹ️ Already on the first page (**1/{total_pages}**)."
+        session["page"] -= 1
+        return format_search_page(session, prefix, media_type="music")
+
+    # Pagination: jump to explicit page
+    if sub == "page" and len(args) >= 3 and args[2].isdigit():
+        target_page = max(1, min(int(args[2]), total_pages))
+        session["page"] = target_page
+        return format_search_page(session, prefix, media_type="music")
+
+    # Download one or multiple items: .ms 1 | .ms 1 2 3 4 | .ms 1,2,3 | .ms 1-4
+    indices, invalid = parse_selection_tokens(args[1:], len(results))
+    if not indices:
+        lines = [
+            "INVALID TRACK SELECTION",
+            "──────────────────────────────────────────",
+            f"Invalid input: {' '.join(args[1:])[:36]}",
+            f"Valid track range: 1 to {len(results)}",
+            f"Examples: {prefix}ms 1 | {prefix}ms 1 2 3 4 | {prefix}ms 1-4",
+            f"Pages: {prefix}ms n | {prefix}ms p / {prefix}mn p",
+        ]
+        text_msg = (
+            f"⚠️ Invalid selection `{' '.join(args[1:])}`. Choose numbers `1-{len(results)}` "
+            f"(e.g. `{prefix}ms 1`, `{prefix}ms 1 2 3 4`, or `{prefix}ms 1-4`)."
+        )
+        return lines, "INVALID SELECTION", text_msg
+
+    items = [{"target": results[i]["url"], "title": results[i]["title"]} for i in indices]
+    quality = state.get("music_quality", "high")
+    ack_lines, ack_title, ack_text = start_download_job(
+        bot=bot,
+        token=token,
+        channel_id=channel_id,
+        items=items,
+        media_type="music",
+        quality=quality,
+        prefix=prefix,
+    )
+    if invalid:
+        note = f"Skipped out-of-range: {', '.join(invalid[:8])}"
+        ack_lines.append(note)
+        ack_text += f"\n⚠️ {note}"
+    return ack_lines, ack_title, ack_text
 
 def handle_music_play(bot, token, channel_id, args, state, author_id):
     """
@@ -463,71 +519,10 @@ def handle_music_play(bot, token, channel_id, args, state, author_id):
 
 def handle_music_quality(bot, token, channel_id, args, state, update_state_func):
     """
-    Text Command: .mquality [best|320k|high|192k|medium|128k|low|64k]
-    Views or sets preferred yt-dlp audio quality format.
+    Text Command: .mq [show | set <preset>]  (alias: .mquality)
+    Shows all audio quality presets + default, or sets active music quality.
     """
-    prefix = state.get("prefix", ".")
-    current_q = state.get("music_quality", "high").lower()
-
-    if len(args) < 2:
-        lines = [
-            "AUDIO QUALITY CONFIGURATION",
-            "──────────────────────────────────────────",
-            f"Current Quality: {current_q.upper()}",
-            "Available Quality Options:",
-            "  1. best / 320k   - Lossless Ultra (320 kbps)",
-            "  2. high / 192k   - High Quality (192 kbps) [Default]",
-            "  3. medium / 128k - Standard Quality (128 kbps)",
-            "  4. low / 64k     - Low / Data Saver (64 kbps)",
-            "──────────────────────────────────────────",
-            f"Set syntax: {prefix}mquality <option>"
-        ]
-
-        text_msg = (
-            f"🎚️ **[ AUDIO QUALITY CONFIGURATION ]**\n"
-            f"Current Quality Setting: `{current_q.upper()}` ({QUALITY_SETTINGS.get(current_q, {}).get('label', 'Default')})\n\n"
-            f"**Available Quality Presets:**\n"
-            f"• `best` or `320k` — 320kbps Lossless Ultra Quality\n"
-            f"• `high` or `192k` — 192kbps High Quality *(Default)*\n"
-            f"• `medium` or `128k` — 128kbps Standard Quality\n"
-            f"• `low` or `64k` — 64kbps Low / Mobile Data Saver\n\n"
-            f"*To change quality, type `{prefix}mquality <preset>` (e.g. `{prefix}mquality best`)*"
-        )
-        return lines, "AUDIO QUALITY SETTINGS", text_msg
-
-    new_q = args[1].lower()
-    if new_q not in QUALITY_SETTINGS:
-        lines = [
-            "INVALID QUALITY PRESET",
-            "──────────────────────────────────────────",
-            f"Unknown preset: '{new_q}'",
-            "Valid Options: best, 320k, high, 192k, medium, 128k, low, 64k"
-        ]
-        text_msg = f"❌ Invalid quality preset `{new_q}`. Choose from: `best`, `320k`, `high`, `192k`, `medium`, `128k`, `low`, `64k`."
-        return lines, "INVALID QUALITY PRESET", text_msg
-
-    # Persist updated setting
-    update_state_func(token, {"music_quality": new_q})
-    q_info = QUALITY_SETTINGS[new_q]
-
-    lines = [
-        "AUDIO QUALITY UPDATED",
-        "──────────────────────────────────────────",
-        f"New Quality: {new_q.upper()}",
-        f"Description: {q_info['label']}",
-        f"Target Bitrate: {q_info['bitrate']}",
-        "──────────────────────────────────────────",
-        "Setting saved persistently to config."
-    ]
-
-    text_msg = (
-        f"✅ **Audio Quality Updated to `{new_q.upper()}`!**\n"
-        f"• **Label:** `{q_info['label']}`\n"
-        f"• **Target Bitrate:** `{q_info['bitrate']}`\n"
-        f"• *Future `{prefix}mplay` extractions will use this quality profile.*"
-    )
-
-    return lines, "QUALITY UPDATED", text_msg
+    return handle_quality_command("music", args, state, update_state_func)
 
 def handle_music_info(bot, token, channel_id, args, state):
     """

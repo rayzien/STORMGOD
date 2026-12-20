@@ -19,17 +19,15 @@ function renderSidebarMenu() {
                 <p class="menu-tag">◈ PROJECT STORMGOD v4.0.0 ◈</p>
                 <ul class="menu-nav">
                     <li><a href="/pages/index.html" onclick="closeMenu()"><span class="sym">◈</span>Home</a></li>
-                    <li><a href="/pages/history.html" onclick="closeMenu()"><span class="sym">◉</span>Caught</a></li>
+                    <li><a href="/pages/history.html" onclick="closeMenu()"><span class="sym">◉</span>Saved</a></li>
                     <li><a href="/pages/profiles.html" onclick="closeMenu()"><span class="sym">👥</span>Profiles</a></li>
                     <li><a href="/pages/settings.html" onclick="closeMenu()"><span class="sym">◫</span>Settings</a></li>
                     <li><a href="/pages/interact.html" onclick="closeMenu()"><span class="sym">◎</span>Interact</a></li>
                     <li><a href="/pages/logs.html" onclick="closeMenu()"><span class="sym">⬡</span>Logs</a></li>
-                    <li><a href="/pages/premium.html" onclick="closeMenu()"><span class="sym">★</span>Premium</a></li>
                     <li><a href="/pages/about.html" onclick="closeMenu()"><span class="sym">◈</span>About</a></li>
                 </ul>
                 <div class="menu-social">
-                    <a href="#">dev by rayzien</a><br>
-                    <a href="/pages/premium.html" style="color:var(--c2); font-size:12px; margin-top:5px; display:inline-block;">★ Buy Premium to Support!</a>
+                    <a href="#">dev by rayzien</a>
                 </div>
             </div>
         </div>

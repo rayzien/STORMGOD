@@ -1,7 +1,7 @@
 import os
 import time
 from dotenv import load_dotenv
-from utils import is_authorized, read_config, send_image_to_discord
+from utils import is_authorized, read_config, send_image_to_discord, write_config
 from image_renderer import generate_glass_card
 
 load_dotenv()
@@ -24,6 +24,8 @@ def get_node_state(token=None):
         "listener_id": config.get("listener_id", "self"),
         "music_enabled": config.get("music_enabled", "true") == "true",
         "music_quality": config.get("music_quality", "high"),
+        "video_enabled": config.get("video_enabled", "true") == "true",
+        "video_quality": config.get("video_quality", "1080p"),
         "snipe_enabled": config.get("snipe_enabled", "true") == "true",
         "autoreply_enabled": config.get("autoreply_enabled", "true") == "true",
         "vcmusic_enabled": config.get("vcmusic_enabled", "true") == "true",
@@ -32,10 +34,10 @@ def get_node_state(token=None):
     }
 
 def update_node_state(token, data):
-    config = read_config()
     key_map = {
         "farm_enabled": lambda v: "true" if v else "false",
         "music_enabled": lambda v: "true" if v else "false",
+        "video_enabled": lambda v: "true" if v else "false",
         "snipe_enabled": lambda v: "true" if v else "false",
         "autoreply_enabled": lambda v: "true" if v else "false",
         "vcmusic_enabled": lambda v: "true" if v else "false",
@@ -44,22 +46,14 @@ def update_node_state(token, data):
         "target_channel": str,
         "listener_id": str,
     }
+    updates = {}
     for k, v in data.items():
-        if k in key_map:
-            config[k] = key_map[k](v)
-        else:
-            config[k] = str(v)
-    
-    config_path = os.path.join(BASE_DIR, "config.txt")
-    try:
-        with open(config_path, "w", encoding="utf-8") as f:
-            for key, val in config.items():
-                f.write(f"{key}={val}\n")
-    except Exception as e:
-        print(f"[{PROJECT_NAME}] Config write error: {e}")
+        updates[k] = key_map[k](v) if k in key_map else str(v)
+    write_config(updates)
 
 
 import commands
+from cog_manager import get_cog_manager
 from commands.utility_commands import record_deleted_message, AUTOREPLY_DATA
 
 RECENT_MESSAGES_CACHE = {} # message_id -> {author_name, author_id, channel_id, content}
@@ -86,6 +80,7 @@ def on_message_delete(resp, bot, token):
                     author_id=msg_data.get("author", {}).get("id", ""),
                     content=msg_data.get("content")
                 )
+            get_cog_manager().emit_hook("on_message_delete", msg_data, bot, token)
         except Exception:
             pass
 
@@ -118,8 +113,9 @@ def on_message(resp, bot, token):
                     token1 = config.get("token", "")
                     token2 = config.get("token2", "")
                     afk_msg = ""
-                    if token == token1: afk_msg = config.get("afk_msg1", "")
-                    elif token == token2: afk_msg = config.get("afk_msg2", "")
+                    if token == token1: afk_msg = config.get("afk_msg1") or config.get("afk_msg", "")
+                    elif token == token2: afk_msg = config.get("afk_msg2") or config.get("afk_msg", "")
+                    else: afk_msg = config.get("afk_msg", "")
                     
                     if afk_msg:
                         global AFK_COOLDOWNS
@@ -137,18 +133,38 @@ def on_message(resp, bot, token):
         prefix = state.get("prefix", ".")
 
         if not content.startswith(prefix):
-            # Check AutoReply Triggers
+            # Notify plug-and-play cog hooks on regular messages
+            get_cog_manager().emit_hook("on_message", msg, bot, token)
+            # Check AutoReply Triggers + Supabase-synced custom_phrases
             try:
                 bot_id = bot.gateway.session.user.get('id')
-                if author_id != bot_id and AUTOREPLY_DATA.get("enabled", True):
-                    triggers = AUTOREPLY_DATA.get("triggers", {})
+                if author_id != bot_id:
                     content_lower = content.lower()
-                    for trig, reply_text in triggers.items():
-                        if trig in content_lower:
-                            bot.sendMessage(channel_id, reply_text)
-                            from web_server import add_log
-                            add_log(f"AutoReply triggered for '{trig}' in channel {channel_id}")
-                            break
+                    replied = False
+                    # 1. Supabase-backed custom phrases from config
+                    raw_phrases = config.get("custom_phrases", "")
+                    if raw_phrases:
+                        import json as _json
+                        plist = _json.loads(raw_phrases)
+                        if isinstance(plist, list):
+                            for item in plist:
+                                trig = str(item.get("phrase") or "").strip().lower()
+                                reply_text = str(item.get("reply") or "").strip()
+                                if trig and reply_text and trig in content_lower:
+                                    bot.sendMessage(channel_id, reply_text)
+                                    from web_server import add_log
+                                    add_log(f"Custom phrase triggered for '{trig}' in channel {channel_id}")
+                                    replied = True
+                                    break
+                    # 2. Legacy in-memory AutoReply triggers
+                    if not replied and AUTOREPLY_DATA.get("enabled", True):
+                        triggers = AUTOREPLY_DATA.get("triggers", {})
+                        for trig, reply_text in triggers.items():
+                            if trig in content_lower:
+                                bot.sendMessage(channel_id, reply_text)
+                                from web_server import add_log
+                                add_log(f"AutoReply triggered for '{trig}' in channel {channel_id}")
+                                break
             except Exception:
                 pass
             return
@@ -156,21 +172,28 @@ def on_message(resp, bot, token):
         if not is_authorized(author_id, token):
             return
 
-        from web_server import add_log
+        from web_server import add_log, record_command_event
         add_log(f"CMD: '{content}' by {author_name}")
+        record_command_event(content, author_name, "PROCESSING")
 
-        commands.execute(
-            content=content,
-            prefix=prefix,
-            state=state,
-            token=token,
-            channel_id=channel_id,
-            author_id=author_id,
-            author_name=author_name,
-            bot=bot,
-            update_state_func=update_node_state,
-            guild_id=guild_id
-        )
+        try:
+            commands.execute(
+                content=content,
+                prefix=prefix,
+                state=state,
+                token=token,
+                channel_id=channel_id,
+                author_id=author_id,
+                author_name=author_name,
+                bot=bot,
+                update_state_func=update_node_state,
+                guild_id=guild_id,
+                raw_msg=msg
+            )
+            record_command_event(content, author_name, "DONE")
+        except Exception as cmd_err:
+            record_command_event(content, author_name, "ERROR")
+            add_log(f"CMD ERROR '{content}': {cmd_err}")
 
 def setup(bot, token=None):
     bot.gateway.command({"function": lambda resp: on_message(resp, bot, token), "name": "MESSAGE_CREATE"})

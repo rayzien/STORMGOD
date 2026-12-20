@@ -5,7 +5,8 @@ import sys
 import subprocess
 from dotenv import load_dotenv
 
-os.system("color")  # Enable ANSI colors on Windows
+if os.name == "nt":
+    os.system("color")  # Enable ANSI colors on Windows
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
@@ -71,14 +72,22 @@ def run_supervisor():
             self.start_worker()
 
         def on_modified(self, event):
-            if event.src_path.endswith('.py') and time.time() - self.last_reload > 2.0:
-                print(f"\n[{PROJECT_NAME}] WATCHDOG: File {os.path.basename(event.src_path)} changed. Seamlessly applying updates...")
+            src = event.src_path or ""
+            if any(skip in src for skip in (".venv", "__pycache__", "/downloads/", "/data/")):
+                return
+            if src.endswith('.py') and time.time() - self.last_reload > 2.0:
+                print(f"\n[{PROJECT_NAME}] WATCHDOG: File {os.path.basename(src)} changed. Seamlessly applying updates...")
                 self.last_reload = time.time()
                 self.restart_worker()
 
     handler = Reloader()
     observer = Observer()
-    observer.schedule(handler, path=".", recursive=True)
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    observer.schedule(handler, path=root_dir, recursive=False)
+    for sub in ("commands", "cogs"):
+        sub_path = os.path.join(root_dir, sub)
+        if os.path.isdir(sub_path):
+            observer.schedule(handler, path=sub_path, recursive=True)
     observer.start()
 
     try:
@@ -103,20 +112,66 @@ def main_worker():
         print("[!] Please run: pip install -r requirements.txt")
         sys.exit(1)
 
-    def start_instance(token):
+    account_lock = threading.Lock()
+    connected_accounts = {}  # slot_id -> {"id": ..., "username": ..., "status": "online"}
+
+    def _publish_accounts(configured_count):
+        with account_lock:
+            online_list = list(connected_accounts.values())
+        web_server.set_accounts_status(len(online_list), configured_count, online_list)
+
+    def start_instance(token, slot_id):
         try:
-            web_server.add_log(f"Booting node: {token[:10]}...")
+            web_server.add_log(f"Booting node #{slot_id}: {token[:10]}...")
             bot = discum.Client(token=token, log=False)
-            
+
+            def _on_ready(resp):
+                if resp.event.ready_supplemental or resp.event.ready:
+                    try:
+                        user = bot.gateway.session.user or {}
+                        uid = str(user.get("id", ""))
+                        av = user.get("avatar")
+                        if uid and av:
+                            ext = "gif" if str(av).startswith("a_") else "png"
+                            avatar_url = f"https://cdn.discordapp.com/avatars/{uid}/{av}.{ext}?size=64"
+                        elif uid.isdigit():
+                            avatar_url = f"https://cdn.discordapp.com/embed/avatars/{(int(uid) >> 22) % 6}.png"
+                        else:
+                            avatar_url = "https://cdn.discordapp.com/embed/avatars/0.png"
+                        info = {
+                            "slot": slot_id,
+                            "id": uid,
+                            "username": str(user.get("username", f"Account {slot_id}")),
+                            "avatar_url": avatar_url,
+                            "status": "online",
+                        }
+                    except Exception:
+                        info = {
+                            "slot": slot_id,
+                            "id": "",
+                            "username": f"Account {slot_id}",
+                            "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png",
+                            "status": "online",
+                        }
+                    with account_lock:
+                        connected_accounts[slot_id] = info
+                    _publish_accounts(len(tokens_to_boot))
+                    web_server.add_log(f"Node #{slot_id} CONNECTED as {info['username']}.")
+
+            bot.gateway.command({"function": _on_ready, "name": "READY"})
+
             interaction_handler.set_bot(bot)
             utility_controller.setup(bot, token)
             spawner.setup(bot, token)
 
-            
-            web_server.add_log(f"Node {token[:10]} SECURED AND ONLINE.")
+            web_server.add_log(f"Node #{slot_id} awaiting Discord READY...")
             bot.gateway.run()
         except Exception as e:
-            web_server.add_log(f"NODE CRASHED ({token[:10]}): {e}")
+            web_server.add_log(f"NODE CRASHED (#{slot_id}): {e}")
+        finally:
+            with account_lock:
+                connected_accounts.pop(slot_id, None)
+            _publish_accounts(len(tokens_to_boot))
 
     # 1. Start Dashboard
     is_cloud = os.environ.get("RENDER") == "true" or os.environ.get("DOCKER") == "1" or "PORT" in os.environ
@@ -137,6 +192,8 @@ def main_worker():
                 if config.get(status_key, "enabled") == "enabled":
                     tokens_to_boot.append(val)
 
+    _publish_accounts(len(tokens_to_boot))
+
     if not tokens_to_boot:
         web_server.add_log("No valid token configured or all accounts are on HOLD! Open the dashboard Settings tab to set your tokens.")
         wait_printed = False
@@ -154,6 +211,7 @@ def main_worker():
                             if config.get(status_key, "enabled") == "enabled":
                                 tokens_to_boot.append(val)
                 if tokens_to_boot:
+                    _publish_accounts(len(tokens_to_boot))
                     break
                 time.sleep(3)
             except KeyboardInterrupt:
@@ -163,7 +221,7 @@ def main_worker():
     web_server.add_log("⭐ Support STORMGOD development! Check the Premium tab.")
     for idx, tok in enumerate(tokens_to_boot, start=1):
         web_server.add_log(f"Launching bot instance #{idx}...")
-        threading.Thread(target=start_instance, args=(tok,), daemon=True).start()
+        threading.Thread(target=start_instance, args=(tok, idx), daemon=True).start()
     
     try:
         while True:
