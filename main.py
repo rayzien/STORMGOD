@@ -584,15 +584,34 @@ def main_worker():
             except Exception:
                 pass
 
+    import supabase_db
     config = web_server.read_config()
-    cfg_source = "config.txt" if os.path.exists(os.path.join(root_dir, "config.txt")) else "env/cloud"
+    if supabase_db.is_enabled():
+        last_ok_fn = getattr(supabase_db, "last_fetch_ok", None)
+        fetch_ok = bool(last_ok_fn()) if callable(last_ok_fn) else True
+        cfg_source = (
+            f"Supabase {supabase_db.TABLE_CONFIG}"
+            if fetch_ok
+            else f"Supabase {supabase_db.TABLE_CONFIG} — fetch failed/fallback"
+        )
+    elif os.path.exists(os.path.join(root_dir, "config.txt")):
+        cfg_source = "config.txt"
+    else:
+        cfg_source = "env/cloud"
     print(f"[{PROJECT_NAME}] [CONFIG SYNCED] Loaded configuration ({cfg_source})")
 
     desired = desired_tokens_from_config(config)
     _publish_accounts(len(desired))
     if not desired:
-        web_server.add_log("No valid token configured or all accounts are on HOLD! Open the dashboard Profiles/Settings tab to set your user token.")
-        print(f"[{PROJECT_NAME}] Waiting for user token to be configured in config.txt or Web UI...")
+        if supabase_db.is_enabled() and not getattr(supabase_db, "last_fetch_ok", lambda: True)():
+            web_server.add_log("Supabase storm_config fetch failed — verify SUPABASE_URL, SUPABASE_SECRET_KEY, and supabase_schema.sql.")
+            print(f"[{PROJECT_NAME}] Failed to read Supabase storm_config — check SUPABASE_URL/SUPABASE_SECRET_KEY and schema.")
+        elif supabase_db.is_enabled():
+            web_server.add_log("No valid token in Supabase storm_config (or all accounts on HOLD). Add key='token' in storm_config or use Profiles.")
+            print(f"[{PROJECT_NAME}] Waiting for active user token in Supabase storm_config or Web UI...")
+        else:
+            web_server.add_log("No valid token configured or all accounts are on HOLD! Open the dashboard Profiles/Settings tab to set your user token.")
+            print(f"[{PROJECT_NAME}] Waiting for user token to be configured in config.txt or Web UI...")
     else:
         web_server.add_log(f"Detected {len(desired)} token account(s). Launching STORMGOD engine instances...")
         web_server.add_log("⭐ Support STORMGOD development! Check the Premium tab.")

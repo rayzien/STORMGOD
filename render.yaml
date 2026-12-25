@@ -19,6 +19,7 @@ services:
       - key: PROJECT_NAME
         value: "PROJECT STORMGOD"
       - key: USE_SUPABASE
-        value: "false"
-      # Optional secrets (set in Render Dashboard -> Environment or configure in Web UI -> Profiles):
-      # DISCORD_TOKEN, DISCORD_TOKEN2, DASHBOARD_PASSWORD, SUPABASE_URL, SUPABASE_SECRET_KEY, SUPABASE_PUBLISHABLE_KEY
+        value: "true"
+      # Render only needs your Supabase credentials (tokens, channels, AFK, and all settings live inside Supabase table `storm_config`):
+      #   SUPABASE_URL, SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY)
+      # Optional: DASHBOARD_PASSWORD (protects the public dashboard URL)

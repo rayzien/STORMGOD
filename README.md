@@ -198,7 +198,7 @@ To set up tables on a Supabase project without affecting any existing tables, ru
 
 Row Level Security (RLS) is enabled on all `storm_*` tables with no anonymous read policies, so `storm_config` stays private to your server-side `SUPABASE_SECRET_KEY` / `service_role` key.
 
-*(Config precedence: local `config.txt` → Supabase `storm_config` → `.env` `DISCORD_TOKEN` if set. Never commit `.env` or share tokens. Self-botting is against Discord TOS.)*
+*(Config precedence: local `config.txt` overlaid by Supabase `storm_config` — which is authoritative when `RENDER=true` or `DOCKER=1` — with `.env` / env `DISCORD_TOKEN` fallback only if still unset. Never commit `.env` or share tokens. Self-botting is against Discord TOS.)*
 
 ### 4. Running the Engine
 Start the backend and the Web UI simultaneously:
@@ -209,7 +209,7 @@ Open your browser and navigate to `http://localhost:8085` to access the Project 
 
 ### 5. One-Click Cloud Deployment (Render Docker)
 Click the **Deploy to Render** button at the top of this README (or connect your fork in Render using the included [`render.yaml`](render.yaml) Blueprint and [`Dockerfile`](Dockerfile)):
-- Uses **Docker** (`runtime: docker`) with automatic `/healthz` health checks and zero blocking secret prompts on Blueprint creation; optional `DISCORD_TOKEN` / `DISCORD_TOKEN2`, `DASHBOARD_PASSWORD`, and Supabase credentials (`SUPABASE_URL`, `SUPABASE_SECRET_KEY`) can be set in Render Dashboard -> **Environment** with **no secrets committed to Git**.
+- Uses **Docker** (`runtime: docker`, `USE_SUPABASE: "true"`) with automatic `/healthz` health checks and zero blocking prompts; set **only** your Supabase credentials (`SUPABASE_URL`, `SUPABASE_SECRET_KEY`) in Render Dashboard -> **Environment** (all tokens and settings remain inside Supabase `storm_config`, with optional `DASHBOARD_PASSWORD` to lock the UI and zero secrets committed to Git).
 - Single-port cloud fallbacks built in: if WebSocket port `8086` is unavailable over HTTPS/cloud proxies, the Web UI automatically switches to **Server-Sent Events (`/api/events`)** and **HTTP state polling (`/api/state`)**, and boots safely even before a token or `config.txt` is created.
 
 See [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md) for full details.

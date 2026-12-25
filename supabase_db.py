@@ -33,7 +33,7 @@ TABLE_LIKED = "storm_liked_media"
 _CACHE_TTL = 15.0  # seconds
 _TIMEOUT = 10
 _LOCK = threading.RLock()
-_CONFIG_CACHE = {"ts": 0.0, "data": None}
+_CONFIG_CACHE = {"ts": 0.0, "data": None, "ok": False}
 _ENV_LOADED = False
 
 
@@ -130,6 +130,12 @@ def invalidate_cache():
     with _LOCK:
         _CONFIG_CACHE["ts"] = 0.0
         _CONFIG_CACHE["data"] = None
+        _CONFIG_CACHE["ok"] = False
+
+
+def last_fetch_ok():
+    with _LOCK:
+        return bool(_CONFIG_CACHE.get("ok"))
 
 
 # ── storm_config ──────────────────────────────────────────────────────────
@@ -138,6 +144,8 @@ def get_all_config(use_cache=True):
     """Fetches all key/value rows from storm_config. Returns {} if unavailable."""
     url, key = _get_credentials()
     if not (url and key):
+        with _LOCK:
+            _CONFIG_CACHE["ok"] = False
         return {}
 
     now = time.time()
@@ -153,15 +161,22 @@ def get_all_config(use_cache=True):
             timeout=_TIMEOUT,
         )
         if r.status_code != 200:
-            return dict(_CONFIG_CACHE["data"] or {})
+            with _LOCK:
+                _CONFIG_CACHE["ok"] = False
+                cached = dict(_CONFIG_CACHE["data"] or {})
+            return cached
         rows = r.json()
         data = {str(row["key"]): str(row.get("value", "")) for row in rows if row.get("key")}
         with _LOCK:
             _CONFIG_CACHE["ts"] = time.time()
             _CONFIG_CACHE["data"] = data
+            _CONFIG_CACHE["ok"] = True
         return dict(data)
     except Exception:
-        return dict(_CONFIG_CACHE["data"] or {})
+        with _LOCK:
+            _CONFIG_CACHE["ok"] = False
+            cached = dict(_CONFIG_CACHE["data"] or {})
+        return cached
 
 
 def get_config(config_key, default=None):

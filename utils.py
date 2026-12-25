@@ -119,9 +119,21 @@ def read_config():
             import supabase_db
             if supabase_db.is_enabled():
                 remote = supabase_db.get_all_config()
-                for k, v in remote.items():
-                    if v != "" or k not in config:
-                        config[k] = normalize_token(v) if is_token_key(k) else v
+                last_ok_fn = getattr(supabase_db, "last_fetch_ok", None)
+                remote_ok = bool(last_ok_fn()) if callable(last_ok_fn) else False
+                is_cloud_ephemeral = (
+                    os.getenv("RENDER", "").strip().lower() == "true"
+                    or os.getenv("DOCKER", "").strip() == "1"
+                )
+                if is_cloud_ephemeral and remote_ok:
+                    config = {
+                        k: (normalize_token(v) if is_token_key(k) else v)
+                        for k, v in remote.items()
+                    }
+                else:
+                    for k, v in remote.items():
+                        if v != "" or k not in config or is_cloud_ephemeral:
+                            config[k] = normalize_token(v) if is_token_key(k) else v
         except Exception:
             pass
 

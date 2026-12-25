@@ -956,9 +956,12 @@ def test_docker_and_render_deployment_manifest_ready():
     assert ".env" in di
     assert "config.txt" in di
 
+    import re
     render_yaml = (repo_root / "render.yaml").read_text(encoding="utf-8")
     assert "healthCheckPath: /healthz" in render_yaml
-    assert "DISCORD_TOKEN" in render_yaml
+    assert re.search(r'-\s*key:\s*USE_SUPABASE\s*\r?\n\s*value:\s*"?true"?', render_yaml)
+    assert "SUPABASE_URL" in render_yaml
+    assert "SUPABASE_SECRET_KEY" in render_yaml
     assert "plan: free" in render_yaml
     assert "autoDeployTrigger: commit" in render_yaml
     assert "sync: false" not in render_yaml
@@ -1609,6 +1612,85 @@ def test_security_and_suser_hardening_regression(tmp_path, monkeypatch):
     assert snap and snap.get("pending") is False
     assert snap.get("errors") == 0
     assert suser_cog._QUERY_CACHE == {}
+
+
+def test_render_supabase_only_loads_and_persists_tokens_without_discord_token_env(tmp_path, monkeypatch):
+    import re
+    import requests
+    from pathlib import Path
+
+    # 1. render.yaml pairs USE_SUPABASE -> "true" without undeclared YAML parser deps
+    ry_text = (Path(__file__).resolve().parent.parent / "render.yaml").read_text(encoding="utf-8")
+    assert re.search(r'-\s*key:\s*USE_SUPABASE\s*\r?\n\s*value:\s*"?true"?', ry_text)
+
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "ENV_PATH", str(tmp_path / ".env.missing"))
+    monkeypatch.setattr(supabase_db, "_ENV_LOADED", True)
+    supabase_db.invalidate_cache()
+
+    try:
+        # 1b. Zero-config boot when USE_SUPABASE=true but credentials are not set yet
+        monkeypatch.setenv("RENDER", "true")
+        monkeypatch.setenv("DOCKER", "1")
+        monkeypatch.setenv("USE_SUPABASE", "true")
+        for k in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_PUBLISHABLE_KEY", "SUPABASE_ANON_KEY"):
+            monkeypatch.delenv(k, raising=False)
+        for k in ("DISCORD_TOKEN", "TOKEN", "DISCORD_TOKEN2", "TOKEN2"):
+            monkeypatch.delenv(k, raising=False)
+        assert supabase_db.is_enabled() is False
+        assert utils.read_config() == {}
+
+        # 2. SUPABASE_SERVICE_ROLE_KEY alias + SUPABASE_URL work cleanly without DISCORD_TOKEN or config.txt
+        monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+        monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "sb_service_role_key")
+
+        sb_rows = {"token": "sb.stored.token", "prefix": "!"}
+
+        def fake_get(url, headers=None, params=None, timeout=None, **kwargs):
+            assert url == "https://example.supabase.co/rest/v1/storm_config"
+            assert headers.get("apikey") == "sb_service_role_key"
+            payload = [{"key": k, "value": v} for k, v in sb_rows.items()]
+            return SimpleNamespace(status_code=200, json=lambda: payload, text=json.dumps(payload))
+
+        def fake_post(url, headers=None, params=None, json=None, timeout=None, **kwargs):
+            assert url == "https://example.supabase.co/rest/v1/storm_config"
+            for row in json or []:
+                sb_rows[row["key"]] = row["value"]
+            return SimpleNamespace(status_code=201, json=lambda: [], text="")
+
+        monkeypatch.setattr(requests, "get", fake_get)
+        monkeypatch.setattr(requests, "post", fake_post)
+
+        assert supabase_db.is_enabled() is True
+        cfg = utils.read_config()
+        assert supabase_db.last_fetch_ok() is True
+        assert cfg["token"] == "sb.stored.token"
+        assert cfg["prefix"] == "!"
+        assert main.desired_tokens_from_config(cfg) == {1: "sb.stored.token"}
+
+        redacted = web_server._redact_config_for_client(cfg)
+        assert redacted["token"] == ""
+        assert redacted["token_configured"] is True
+
+        # 3. Clearing or deleting a key in Supabase storm_config overrides stale container config.txt on Render
+        utils.write_config({"token": "stale.container.token", "afk_enabled": "true"})
+        assert sb_rows["afk_enabled"] == "true"
+        sb_rows["token"] = ""
+        supabase_db.invalidate_cache()
+        refreshed = utils.read_config()
+        assert refreshed["token"] == ""
+        assert main.desired_tokens_from_config(refreshed) == {}
+
+        # Deleting the row completely from Supabase storm_config removes stale local config.txt key
+        del sb_rows["token"]
+        supabase_db.invalidate_cache()
+        after_delete = utils.read_config()
+        assert "token" not in after_delete
+        assert main.desired_tokens_from_config(after_delete) == {}
+    finally:
+        supabase_db.invalidate_cache()
+
 
 
 
