@@ -7,13 +7,14 @@ COMMANDS_DOC = {
     "core": {
         "title": "CORE MODULES",
         "tag": "[CORE]",
-        "icon": "◈",
+        "icon": "[*]",
         "description": "Essential system utilities & channel controls",
         "commands": {
             "help": ("Display command list, submenus, or detailed usage.", ".help [category | command]"),
             "ping": ("Check node connection latency and gateway health.", ".ping"),
             "status": ("View STORM GOD engine status and credits.", ".status"),
             "history": ("View paginated event history log entries.", ".history [page]"),
+            "mode": ("Switch access between Private (self) and Public (all).", ".mode [private | public]"),
             "allow": ("Enable bot listening and commands in a channel.", ".allow [channel_id]"),
             "block": ("Disable bot listening and commands in a channel.", ".block [channel_id]"),
             "purge": ("Delete sent messages in channel or across servers.", ".purge [count | all]"),
@@ -26,7 +27,7 @@ COMMANDS_DOC = {
     "farm": {
         "title": "AUTOMATION MODULES",
         "tag": "[AUTO]",
-        "icon": "⚡",
+        "icon": "[+]",
         "description": "Automation & failsafe controls",
         "commands": {
             "dark": ("Toggle STORM GOD automation engine (ON/OFF).", ".dark"),
@@ -37,7 +38,7 @@ COMMANDS_DOC = {
     "prompts": {
         "title": "PROMPT MODULES",
         "tag": "[PROMPTS]",
-        "icon": "❓",
+        "icon": "[?]",
         "description": "Interactive confirmation prompts",
         "commands": {
             "yes / accept": ("Confirm active system verification prompt.", ".yes OR .accept"),
@@ -47,7 +48,7 @@ COMMANDS_DOC = {
     "premium": {
         "title": "PREMIUM MODULES",
         "tag": "[PREMIUM]",
-        "icon": "★",
+        "icon": "[#]",
         "description": "Exclusive upgrades & enterprise capabilities",
         "commands": {
             "premium": ("List all available premium features and license info.", ".premium")
@@ -56,15 +57,18 @@ COMMANDS_DOC = {
     "music": {
         "title": "YT-DLP MUSIC SYSTEM",
         "tag": "[MUSIC]",
-        "icon": "♫",
+        "icon": "[~]",
         "description": "Multi-source music downloader, search, player & VC stream controls",
         "commands": {
             "mdl": ("Direct download music from YT or other supported sites.", ".mdl <url or query>"),
             "msearch": ("Search music in real time (supports sc:, yt:, bil:, dm:).", ".msearch <song / artist>"),
             "ms / mn": ("Turn pages (n/p) or download 1 / multiple tracks.", ".ms [n | p | 1 2 3 4 | 1-4]"),
             "mq": ("Show all music quality presets or set active quality.", ".mq [show | set highest]"),
-            "mplay / play": ("Extract and queue YouTube audio track.", ".mplay <song name or URL>"),
-            "vcmusic": ("Extract direct voice channel audio stream.", ".vcmusic <song name or URL>"),
+            "mplay / play": ("Extract, queue, and stream audio in VC if connected.", ".mplay <song name or URL>"),
+            "vcjoin": ("Join your current or given Voice Channel (DAVE E2EE).", ".vcjoin [vc_channel_id]"),
+            "vcmusic": ("Join VC & stream live audio (or extract direct link).", ".vcmusic [vc_id] <song or URL>"),
+            "vcleave": ("Disconnect from the active Voice Channel.", ".vcleave"),
+            "vmsg": ("Send any song, URL, or reply attachment as a Voice Message.", ".vmsg <song or URL> (or reply)"),
             "vcvideo": ("Inspect voice video stream codecs & resolutions.", ".vcvideo <query or URL>"),
             "minfo": ("Inspect track technical specs & codecs.", ".minfo <song name or URL>"),
             "mqueue": ("Display active playlist and queued tracks.", ".mqueue"),
@@ -77,7 +81,7 @@ COMMANDS_DOC = {
     "video": {
         "title": "VIDEO DOWNLOADER",
         "tag": "[VIDEO]",
-        "icon": "▶",
+        "icon": "[>]",
         "description": "Multi-source video downloader & web extractor (YT, TikTok, IG, X & 1000+ sites)",
         "commands": {
             "vdl": ("Direct download video from YT or other supported sites.", ".vdl <url or query>"),
@@ -91,7 +95,7 @@ COMMANDS_DOC = {
     "utility": {
         "title": "UTILITY & AUTOMATION",
         "tag": "[UTILITY]",
-        "icon": "⚙",
+        "icon": "[*]",
         "description": "AFK auto-responder, snipe, keyword auto-reply & donation portal",
         "commands": {
             "afk": ("Toggle AFK mode or set away message.", ".afk [on <msg> | off | status]"),
@@ -104,7 +108,7 @@ COMMANDS_DOC = {
     "sticker": {
         "title": "STICKER MANAGER",
         "tag": "[STICKER]",
-        "icon": "🎨",
+        "icon": "[#]",
         "description": "Collect & send server stickers anywhere",
         "commands": {
             "add sticker": ("Collect all stickers from current server.", ".add sticker"),
@@ -115,7 +119,7 @@ COMMANDS_DOC = {
     "emoji": {
         "title": "EMOJI MANAGER",
         "tag": "[EMOJI]",
-        "icon": "😎",
+        "icon": "[:)]",
         "description": "Use custom emojis without Nitro — send as image links",
         "commands": {
             "e": ("Send a custom emoji as image URL (no Nitro).", ".e <emoji_name> OR .e <number>"),
@@ -127,7 +131,7 @@ COMMANDS_DOC = {
     "cogs": {
         "title": "PLUG-IN COGS",
         "tag": "[COGS]",
-        "icon": "🧩",
+        "icon": "[+]",
         "description": "Hot-reloadable plug-and-play cog system manager",
         "commands": {
             "cog": ("List, info, load, unload, reload, enable, disable or create cogs.", ".cog [list|info|load|unload|reload|enable|disable|create]"),
@@ -164,6 +168,12 @@ COMMAND_SUGGESTIONS = {
     "searchm": "msearch",
     "searchv": "vsearch",
     "vc": "vcmusic",
+    "vcplay": "vcmusic",
+    "joinvc": "vcjoin",
+    "leavevc": "vcleave",
+    "voicemsg": "vmsg",
+    "vm": "vmsg",
+    "sendvoice": "vmsg",
     "video": "vdl",
     "away": "afk",
     "snip": "snipe",
@@ -239,7 +249,7 @@ def get_help_manifest(prefix, query=None):
                     {
                         "type": 2,
                         "style": 2,
-                        "label": "◀ Back to Help",
+                        "label": "< Back to Help",
                         "custom_id": "help_back"
                     }
                 ]

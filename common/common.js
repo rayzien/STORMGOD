@@ -392,6 +392,10 @@ function _handleLiveFrame(frame) {
         updateMediaStatsUI(frame.data);
     } else if (frame.type === 'cmd_activity') {
         updateCmdActivityUI(frame.data);
+    } else if (frame.type === 'sent_replies') {
+        updateSentRepliesUI(frame.data);
+    } else if (frame.type === 'activity') {
+        updateActivityFeedUI(frame.data);
     }
 }
 
@@ -413,6 +417,8 @@ function _startPollingFallback() {
             if (snap.accounts) _handleLiveFrame({ type: 'accounts_status', data: snap.accounts });
             if (snap.media) _handleLiveFrame({ type: 'media_stats', data: snap.media });
             if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
+            if (snap.sent_replies) _handleLiveFrame({ type: 'sent_replies', data: snap.sent_replies });
+            if (snap.activity) _handleLiveFrame({ type: 'activity', data: snap.activity });
         } catch (_) {
             _setNetStatus(false, 'Reconnecting...');
         }
@@ -496,6 +502,8 @@ async function connectWebSocket() {
             if (snap.accounts) _handleLiveFrame({ type: 'accounts_status', data: snap.accounts });
             if (snap.media) _handleLiveFrame({ type: 'media_stats', data: snap.media });
             if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
+            if (snap.sent_replies) _handleLiveFrame({ type: 'sent_replies', data: snap.sent_replies });
+            if (snap.activity) _handleLiveFrame({ type: 'activity', data: snap.activity });
         }
     } catch (_) {
         _connectSSEFallback();
@@ -792,9 +800,78 @@ document.addEventListener('DOMContentLoaded', () => {
         .then(r => r.ok ? r.json() : null)
         .then(data => { if (data) updateCmdActivityUI(data); })
         .catch(() => {});
+    fetch('/api/replies')
+        .then(r => r.ok ? r.json() : null)
+        .then(d => { if (d && Array.isArray(d.items)) updateSentRepliesUI(d.items); })
+        .catch(() => {});
+    fetch('/api/activity')
+        .then(r => r.ok ? r.json() : null)
+        .then(d => { if (d && Array.isArray(d.items)) updateActivityFeedUI(d.items); })
+        .catch(() => {});
     loadCogsSummary();
     loadAfkPanel();
 });
+
+function updateSentRepliesUI(items) {
+    const listEl = document.getElementById('home-sent-replies-list');
+    const cntEl = document.getElementById('home-replies-count');
+    const rows = Array.isArray(items) ? items : [];
+    if (cntEl) cntEl.textContent = `${rows.length} SENT`;
+    if (!listEl) return;
+    if (!rows.length) {
+        listEl.innerHTML = '<div style="color:rgba(255,255,255,0.42); font-family:\'Space Grotesk\',sans-serif; font-size:12px; padding:12px 4px;">No AFK or Trigger replies sent yet. Enable AFK or add a phrase above.</div>';
+        return;
+    }
+    listEl.innerHTML = rows.slice(0, 25).map(it => {
+        const isAfk = String(it.kind || 'AFK').toUpperCase() === 'AFK';
+        const tagCol = isAfk ? 'var(--c1)' : 'var(--c2)';
+        const scope = it.trigger ? ` · ${_escapeHtml(it.trigger)}` : (it.guild_id ? ' · server' : ' · DM');
+        const promptLine = it.prompt_snippet ? `<div style="color:rgba(255,255,255,0.52); font-size:11px; margin-top:3px;">In: &ldquo;${_escapeHtml(it.prompt_snippet)}&rdquo;</div>` : '';
+        return `
+            <div class="sg-feed-row" style="border-left-color:${tagCol};">
+                <div style="display:flex; justify-content:space-between; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <span><strong style="color:${tagCol};">[${_escapeHtml(it.kind || 'REPLY')}]</strong> &rarr; <strong>@${_escapeHtml(it.author_name || 'User')}</strong><span style="color:rgba(255,255,255,0.5); font-size:11px;">${scope}</span></span>
+                    <span style="color:rgba(255,255,255,0.42); font-size:10px; font-family:monospace;">${_escapeHtml(it.time || '')}</span>
+                </div>
+                ${promptLine}
+                <div style="color:#fff; margin-top:3px;">Sent: ${_escapeHtml(it.reply_text || '')}</div>
+            </div>`;
+    }).join('');
+}
+
+async function clearHomeSentReplies() {
+    try {
+        await fetch('/api/replies/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        updateSentRepliesUI([]);
+        showToast('CLEARED', 'Sent replies log cleared.');
+    } catch (_) {}
+}
+
+function updateActivityFeedUI(items) {
+    const listEl = document.getElementById('home-live-history-list');
+    const cntEl = document.getElementById('home-activity-count');
+    const rows = Array.isArray(items) ? items : [];
+    if (cntEl) cntEl.textContent = `${rows.length} EVENTS`;
+    if (!listEl) return;
+    if (!rows.length) {
+        listEl.innerHTML = '<div style="color:rgba(255,255,255,0.42); font-family:\'Space Grotesk\',sans-serif; font-size:12px; padding:12px 4px;">Waiting for engine activity (commands, saves, downloads, VC)...</div>';
+        return;
+    }
+    listEl.innerHTML = rows.slice(0, 30).map(it => {
+        const kind = String(it.kind || 'SYS').toUpperCase();
+        const st = String(it.status || 'INFO').toUpperCase();
+        const bdr = st === 'ERROR' ? 'var(--c1)' : (kind === 'AFK' || kind === 'TRIGGER' || kind === 'VC' ? 'var(--c2)' : 'rgba(255,255,255,0.35)');
+        const detail = it.detail ? `<div style="color:rgba(255,255,255,0.52); font-size:11px; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${_escapeHtml(it.detail)}</div>` : '';
+        return `
+            <div class="sg-feed-row" style="border-left-color:${bdr};">
+                <div style="display:flex; justify-content:space-between; gap:8px; align-items:center;">
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><strong style="color:${bdr};">[${_escapeHtml(kind)}]</strong> <span style="color:#fff;">${_escapeHtml(it.summary || '')}</span></span>
+                    <span style="color:rgba(255,255,255,0.42); font-size:10px; font-family:monospace; flex-shrink:0;">${_escapeHtml(it.time || '')}</span>
+                </div>
+                ${detail}
+            </div>`;
+    }).join('');
+}
 
 let homeAfkState = { afk_enabled: false, afk_msg: '', custom_phrases: [], backend: 'local' };
 
@@ -1950,6 +2027,46 @@ function toggleAFKEngine() {
     pushConfig({ afk_enabled: nextVal });
 }
 
+function getEffectiveAccessMode() {
+    const mode = String((localConfig && localConfig.access_mode) || '').trim().toLowerCase();
+    if (mode === 'public' || mode === 'private') return mode;
+    const rawL = String((localConfig && localConfig.listener_id) || '').trim().toLowerCase();
+    return ['*', 'all', 'public'].includes(rawL) ? 'public' : 'private';
+}
+
+function syncAccessModeUI() {
+    const mode = getEffectiveAccessMode();
+    const isPub = mode === 'public';
+    document.querySelectorAll('.sg-access-mode-badge').forEach(el => {
+        el.textContent = isPub ? 'PUBLIC (EVERYONE)' : 'PRIVATE (SELF ONLY)';
+        el.style.color = isPub ? '#00e676' : 'var(--c2)';
+    });
+    document.querySelectorAll('.sg-access-mode-desc').forEach(el => {
+        el.textContent = isPub
+            ? 'Public: Everyone (non-bots) can use commands like .help, .mplay, .extract, .suser, .vmsg. Owner-only: .purge, .prefix, .mode.'
+            : 'Private: Only you & listed allowed IDs can run commands.';
+    });
+    document.querySelectorAll('.sg-access-private-btn').forEach(btn => {
+        btn.style.borderColor = !isPub ? 'var(--c2)' : 'rgba(255,255,255,0.2)';
+        btn.style.background = !isPub ? 'rgba(255,204,0,0.16)' : 'transparent';
+        btn.style.color = !isPub ? '#fff' : 'rgba(255,255,255,0.6)';
+    });
+    document.querySelectorAll('.sg-access-public-btn').forEach(btn => {
+        btn.style.borderColor = isPub ? '#00e676' : 'rgba(255,255,255,0.2)';
+        btn.style.background = isPub ? 'rgba(0,230,118,0.16)' : 'transparent';
+        btn.style.color = isPub ? '#00e676' : 'rgba(255,255,255,0.6)';
+    });
+}
+
+async function setAccessMode(mode) {
+    const next = String(mode || '').toLowerCase() === 'public' ? 'public' : 'private';
+    playSound(next === 'public' ? 'toggle-on' : 'toggle-off');
+    localConfig.access_mode = next;
+    syncAccessModeUI();
+    const ok = await pushConfig({ access_mode: next });
+    showToast(ok ? 'ACCESS MODE' : 'ERROR', ok ? `Command access set to ${next.toUpperCase()}.` : 'Failed to update access mode.');
+}
+
 function syncSettingsSwitches() {
     const setSw = (id, active) => {
         const el = document.getElementById(id);
@@ -1960,6 +2077,7 @@ function syncSettingsSwitches() {
     setSw('autoreplySwitch', localConfig.autoreply_enabled !== 'false');
     setSw('vcmusicSwitch', localConfig.vcmusic_enabled !== 'false');
     setSw('afkSwitch', localConfig.afk_enabled === 'true');
+    syncAccessModeUI();
 }
 
 
@@ -2030,6 +2148,7 @@ async function loadUserProfiles() {
         }
     }
     container.innerHTML = html;
+    syncAccessModeUI();
 }
 
 let loadedGuilds = [];
@@ -2117,6 +2236,7 @@ function renderServersUI() {
     });
     
     container.innerHTML = html;
+    syncAccessModeUI();
 }
 
 async function loadGuildChannels(guildId) {
@@ -2241,7 +2361,15 @@ function _renderProfileMgmtPanel(idx, profileData = null) {
     }).join('');
 
     return `
-        <div style="margin-bottom:15px; padding:14px 16px; background:rgba(255,255,255,0.03); border-radius:6px; border:1px solid rgba(255,255,255,0.08); font-family:'Space Grotesk', sans-serif;">
+        <div style="margin-bottom:15px; padding:12px 16px; background:rgba(255,255,255,0.03); border-radius:6px; border:1px solid rgba(255,255,255,0.08); font-family:'Space Grotesk', sans-serif;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                <span style="font-size:11px; color:rgba(255,255,255,0.65); text-transform:uppercase; letter-spacing:1px;">Command Privacy Mode</span>
+                <span class="sg-access-mode-badge" style="font-size:10px; font-weight:700; color:var(--c2);">PRIVATE</span>
+            </div>
+            <div style="display:flex; gap:8px; margin-bottom:14px;">
+                <button type="button" class="btn sg-access-private-btn" style="flex:1; padding:6px 10px; font-size:12px;" onclick="setAccessMode('private')">PRIVATE</button>
+                <button type="button" class="btn btn-ghost-dark sg-access-public-btn" style="flex:1; padding:6px 10px; font-size:12px;" onclick="setAccessMode('public')">PUBLIC</button>
+            </div>
             <span style="font-size:11px; color:rgba(255,255,255,0.65); display:block; margin-bottom:8px; text-transform:uppercase; letter-spacing:1px;">Discord Status Management</span>
             <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;">${statusButtons}</div>
             <div style="display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
@@ -2345,6 +2473,7 @@ async function renderDynamicProfiles(force = false) {
     }
 
     container.innerHTML = html;
+    syncAccessModeUI();
 
     // Fetch and inject profile data
     for (const acc of accounts) {
@@ -2579,6 +2708,7 @@ function showEditAccountForm(idx, isNew = false) {
     </div>`;
 
     container.innerHTML = html;
+    syncAccessModeUI();
     if ((currentToken && currentToken.trim()) || hasServerToken) {
         fetchAndInjectProfileData(currentToken.trim(), `edit_profile_preview_${idx}`, idx);
     }

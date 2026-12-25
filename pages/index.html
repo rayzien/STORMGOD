@@ -56,14 +56,51 @@
             border-radius: 2px;
             color: rgba(255,255,255,0.55);
         }
-        .sg-afk-panel {
-            flex: 1;
-            min-width: 310px;
-            max-width: 440px;
-            padding: 24px 24px 20px;
-            background: #000;
-            border: 1px solid rgba(255,255,255,0.12);
+        .sg-floating-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 16px;
+            width: 100%;
+            margin-top: 24px;
+            background: transparent;
+            border: none;
+        }
+        .sg-floating-panel {
+            width: 100%;
+            background: rgba(12, 14, 22, 0.24);
+            backdrop-filter: blur(18px) saturate(135%);
+            -webkit-backdrop-filter: blur(18px) saturate(135%);
+            border: 1px solid rgba(255, 255, 255, 0.14);
             border-top: 2px solid var(--c1);
+            box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+            padding: 24px 26px;
+            position: relative;
+            z-index: 20;
+        }
+        #hero .cards {
+            background: transparent;
+            border: none;
+            gap: 16px;
+            width: 100%;
+        }
+        #hero .cards .card {
+            background: rgba(12, 14, 22, 0.24);
+            backdrop-filter: blur(18px) saturate(135%);
+            -webkit-backdrop-filter: blur(18px) saturate(135%);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            box-shadow: 0 16px 42px rgba(0, 0, 0, 0.25);
+        }
+        .sg-afk-panel {
+            flex: 1 1 360px;
+            min-width: 300px;
+            max-width: 560px;
+            padding: 24px 24px 20px;
+            background: rgba(12, 14, 22, 0.24);
+            backdrop-filter: blur(18px) saturate(135%);
+            -webkit-backdrop-filter: blur(18px) saturate(135%);
+            border: 1px solid rgba(255,255,255,0.14);
+            border-top: 2px solid var(--c1);
+            box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
             z-index: 20;
         }
         .sg-afk-panel input[type="text"] {
@@ -72,16 +109,35 @@
             font-size: 12px;
         }
         .sg-home-finder {
-            margin: 48px auto 0;
-            max-width: 960px;
+            margin: 24px 0 0;
+            max-width: 100%;
             width: 100%;
-            background: rgba(0, 0, 0, 0.92);
+            background: rgba(12, 14, 22, 0.24);
+            backdrop-filter: blur(18px) saturate(135%);
+            -webkit-backdrop-filter: blur(18px) saturate(135%);
             border: 1px solid rgba(255, 255, 255, 0.14);
             border-top: 2px solid var(--c1);
-            padding: 26px;
+            padding: 26px 28px;
             position: relative;
             z-index: 20;
-            box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65);
+            box-shadow: 0 20px 55px rgba(0, 0, 0, 0.28);
+        }
+        .sg-feed-scroll {
+            max-height: 290px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            margin-top: 12px;
+        }
+        .sg-feed-row {
+            padding: 10px 12px;
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-left: 2px solid var(--c2);
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 12px;
+            line-height: 1.45;
         }
         .sg-home-finder input[type="text"],
         .sg-home-finder select {
@@ -279,7 +335,42 @@
             </div>
         </div>
 
-        <!-- Bottom-Center Live User Finder & Full Profile Inspector -->
+        <!-- Stretched Floating Telemetry: Sent Replies & Live Engine History -->
+        <div class="sg-floating-grid" id="home-activity-grid">
+            <div id="home-sent-replies-box" class="sg-floating-panel">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; padding-bottom:12px; border-bottom:1px solid rgba(255,255,255,0.09);">
+                    <div>
+                        <div style="font-family:'Bebas Neue',sans-serif; font-size:26px; letter-spacing:1.4px; color:#fff; line-height:1;">SENT <span style="color:var(--c2);">REPLIES</span></div>
+                        <div style="font-family:'Space Grotesk',sans-serif; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:rgba(255,255,255,0.52); margin-top:3px;">AFK &amp; Trigger replies sent live to Discord users</div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span id="home-replies-count" class="sg-tag">0 SENT</span>
+                        <button type="button" class="btn btn-ghost-dark" style="padding:4px 10px; font-size:11px;" onclick="clearHomeSentReplies()">CLEAR</button>
+                    </div>
+                </div>
+                <div id="home-sent-replies-list" class="sg-feed-scroll">
+                    <div style="color:rgba(255,255,255,0.42); font-family:'Space Grotesk',sans-serif; font-size:12px; padding:12px 4px;">No AFK or Trigger replies sent yet. Enable AFK or add a phrase above.</div>
+                </div>
+            </div>
+
+            <div id="home-live-history-box" class="sg-floating-panel" style="border-top-color:var(--c2);">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; padding-bottom:12px; border-bottom:1px solid rgba(255,255,255,0.09);">
+                    <div>
+                        <div style="font-family:'Bebas Neue',sans-serif; font-size:26px; letter-spacing:1.4px; color:#fff; line-height:1;">LIVE <span style="color:var(--c1);">ACTIVITY</span> &amp; HISTORY</div>
+                        <div style="font-family:'Space Grotesk',sans-serif; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:rgba(255,255,255,0.52); margin-top:3px;">What STORMGOD is doing right now across Discord &amp; Web</div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span id="home-activity-count" class="sg-tag">0 EVENTS</span>
+                        <a href="/pages/history.html" class="btn btn-ghost-dark" style="padding:4px 10px; font-size:11px; text-decoration:none;">VAULT ↗</a>
+                    </div>
+                </div>
+                <div id="home-live-history-list" class="sg-feed-scroll">
+                    <div style="color:rgba(255,255,255,0.42); font-family:'Space Grotesk',sans-serif; font-size:12px; padding:12px 4px;">Waiting for engine activity (commands, saves, downloads, VC)...</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Full-Width Floating Live User Finder & Full Profile Inspector -->
         <div id="home-suser-section" class="sg-home-finder" role="region" aria-label="User Finder">
             <div style="display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid rgba(255,255,255,0.09);">
                 <div>

@@ -240,7 +240,8 @@ def get_self_info(token):
 def get_self_id(token):
     return get_self_info(token).get("id", "")
 
-def is_authorized(user_id, token=None, self_id=None):
+def is_owner_authorized(user_id, token=None, self_id=None):
+    """Strict authorization: only bot owner ('self') and explicitly configured listener IDs."""
     config = read_config()
     raw_listener = (config.get("listener_id") or "").strip()
     if raw_listener.lower() in ("none", "off", "false", "disabled"):
@@ -251,12 +252,33 @@ def is_authorized(user_id, token=None, self_id=None):
     if not user_id:
         return False
 
+    if listener_id.lower() in ("*", "all", "public"):
+        return bool(resolved_self_id) and user_id == resolved_self_id
     if listener_id.lower() == "self":
         return bool(resolved_self_id) and user_id == resolved_self_id
     allowed = [i.strip() for i in listener_id.split(",") if i.strip()]
     if "self" in [a.lower() for a in allowed] and resolved_self_id:
         allowed.append(resolved_self_id)
     return user_id in allowed
+
+
+def is_authorized(user_id, token=None, self_id=None, is_bot=False):
+    if is_bot:
+        return False
+    config = read_config()
+    raw_listener = (config.get("listener_id") or "").strip()
+    access_mode = (config.get("access_mode") or "").strip().lower()
+    user_id = str(user_id or "")
+    if not user_id:
+        return False
+
+    if access_mode == "private":
+        return is_owner_authorized(user_id, token=token, self_id=self_id)
+    if access_mode == "public" or raw_listener.lower() in ("*", "all", "public"):
+        return True
+    if raw_listener.lower() in ("none", "off", "false", "disabled"):
+        return False
+    return is_owner_authorized(user_id, token=token, self_id=self_id)
 
 def is_developer(user_id):
     return str(user_id) == os.getenv("DEVELOPER_ID", "")
@@ -293,40 +315,112 @@ def _chunk_discord_text(text, max_len=1950):
         chunks.append("".join(cur).rstrip("\n"))
     return [c for c in chunks if c]
 
-def send_text_to_discord(token, channel_id, content="", bot=None):
-    """Sends a text message safely (<=1950 chars/chunk) via discum bot with direct REST fallback."""
+def discord_api_headers(token, content_type="application/json"):
+    hdr = {
+        "Authorization": normalize_token(token),
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    if content_type:
+        hdr["Content-Type"] = content_type
+    return hdr
+
+
+def send_text_message_with_id(token, channel_id, content="", bot=None, reply_to_message_id=None, guild_id=None, mention_replied_user=True):
+    """Sends a text message (optionally inline replying) and returns (ok: bool, message_id: str|None)."""
     import requests
     token = normalize_token(token)
     chunks = _chunk_discord_text(content, max_len=1950)
     if not chunks:
-        return False
+        return False, None
 
-    headers = {
-        "Authorization": token,
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-    }
+    headers = discord_api_headers(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
+    first_id = None
     all_ok = True
-    for chunk in chunks:
+
+    for idx, chunk in enumerate(chunks):
         sent_ok = False
-        if bot is not None:
+        msg_id = None
+        if bot is not None and not reply_to_message_id:
             try:
                 resp = bot.sendMessage(channel_id, chunk)
                 status = getattr(resp, "status_code", None)
                 if status is None or status in (200, 201):
                     sent_ok = True
+                    try:
+                        j = resp.json() if hasattr(resp, "json") else {}
+                        if isinstance(j, dict) and j.get("id"):
+                            msg_id = str(j["id"])
+                    except Exception:
+                        pass
             except Exception:
                 sent_ok = False
+
         if not sent_ok and token:
+            payload = {"content": chunk}
+            if reply_to_message_id and idx == 0:
+                ref = {"message_id": str(reply_to_message_id), "fail_if_not_exists": False}
+                if guild_id:
+                    ref["guild_id"] = str(guild_id)
+                payload["message_reference"] = ref
+                payload["allowed_mentions"] = {"replied_user": bool(mention_replied_user)}
             try:
-                r = requests.post(url, headers=headers, json={"content": chunk}, timeout=10)
+                r = requests.post(url, headers=headers, json=payload, timeout=10)
                 sent_ok = r.status_code in (200, 201)
+                if sent_ok:
+                    try:
+                        j = r.json()
+                        if isinstance(j, dict) and j.get("id"):
+                            msg_id = str(j["id"])
+                    except Exception:
+                        pass
             except Exception:
                 sent_ok = False
+
+        if idx == 0:
+            first_id = msg_id
         if not sent_ok:
             all_ok = False
-    return all_ok
+
+    return all_ok, first_id
+
+
+def edit_text_message(token, channel_id, message_id, content):
+    """Edits an existing Discord message in place for real-time ASCII text animations."""
+    import requests
+    tok = normalize_token(token)
+    if not tok or not channel_id or not message_id:
+        return False
+    chunks = _chunk_discord_text(content, max_len=1950)
+    if not chunks:
+        return False
+    try:
+        r = requests.patch(
+            f"https://discord.com/api/v9/channels/{channel_id}/messages/{message_id}",
+            headers=discord_api_headers(tok),
+            json={"content": chunks[0]},
+            timeout=10,
+        )
+        return r.status_code in (200, 201)
+    except Exception:
+        return False
+
+
+def send_text_to_discord(token, channel_id, content="", bot=None, reply_to_message_id=None, guild_id=None, mention_replied_user=True):
+    """Sends a text message safely (<=1950 chars/chunk) via discum bot with direct REST reply support."""
+    ok, _ = send_text_message_with_id(
+        token,
+        channel_id,
+        content=content,
+        bot=bot,
+        reply_to_message_id=reply_to_message_id,
+        guild_id=guild_id,
+        mention_replied_user=mention_replied_user,
+    )
+    return ok
+
+
+_ORIG_SEND_TEXT = send_text_to_discord
 
 def send_image_to_discord(token, channel_id, file_path, content="", components=None, auto_delete_delay=0):
     import requests, json, threading, time
@@ -372,7 +466,10 @@ def send_file_to_discord(token, channel_id, file_path, content="", filename=None
     import requests, mimetypes
     token = normalize_token(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
-    headers = {"Authorization": token}
+    headers = {
+        "Authorization": token,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
     upload_name = filename or os.path.basename(file_path)
     mime_type = mimetypes.guess_type(upload_name)[0] or "application/octet-stream"
     try:
@@ -386,3 +483,76 @@ def send_file_to_discord(token, channel_id, file_path, content="", filename=None
     except Exception as e:
         print(f"[{PROJECT_NAME}] send_file_to_discord exception: {e}")
         return False, 0, str(e)
+
+
+def send_voice_message_to_discord(token, channel_id, ogg_path, duration_secs, waveform_b64, reply_to_message_id=None, timeout=120):
+    """
+    Uploads an Opus .ogg file via Discord's 3-step attachments flow and sends it as a native
+    Discord Voice Message (flags: 8192 with duration_secs and base64 waveform).
+    Returns {"ok": bool, "status_code": int, "message": dict, "error": str}.
+    """
+    import requests
+    tok = normalize_token(token)
+    if not tok:
+        return {"ok": False, "status_code": 0, "message": {}, "error": "Missing Discord token."}
+    if not ogg_path or not os.path.exists(ogg_path):
+        return {"ok": False, "status_code": 0, "message": {}, "error": "Voice OGG file missing."}
+
+    file_size = os.path.getsize(ogg_path)
+    headers = {
+        "Authorization": tok,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    try:
+        # Step 1: Request upload slot
+        r1 = requests.post(
+            f"https://discord.com/api/v9/channels/{channel_id}/attachments",
+            headers=headers,
+            json={"files": [{"id": "0", "filename": "voice-message.ogg", "file_size": file_size}]},
+            timeout=15,
+        )
+        if r1.status_code not in (200, 201):
+            return {"ok": False, "status_code": r1.status_code, "message": {}, "error": f"Attachment slot failed ({r1.status_code}): {r1.text[:200]}"}
+        atts = (r1.json() or {}).get("attachments") or []
+        if not atts or not atts[0].get("upload_url") or not atts[0].get("upload_filename"):
+            return {"ok": False, "status_code": r1.status_code, "message": {}, "error": "Discord returned incomplete upload slot metadata."}
+        upload_url = atts[0]["upload_url"]
+        uploaded_filename = atts[0]["upload_filename"]
+
+        # Step 2: Upload raw audio/ogg bytes to pre-signed URL without Discord Authorization header
+        with open(ogg_path, "rb") as f:
+            audio_bytes = f.read()
+        r2 = requests.put(
+            upload_url,
+            headers={"Content-Type": "audio/ogg"},
+            data=audio_bytes,
+            timeout=timeout,
+        )
+        if r2.status_code not in (200, 201, 204):
+            return {"ok": False, "status_code": r2.status_code, "message": {}, "error": f"Audio PUT failed ({r2.status_code}): {r2.text[:160]}"}
+
+        # Step 3: Post native Voice Message (flags: 8192)
+        payload = {
+            "flags": 8192,
+            "attachments": [{
+                "id": "0",
+                "filename": "voice-message.ogg",
+                "uploaded_filename": uploaded_filename,
+                "duration_secs": round(float(duration_secs), 2),
+                "waveform": str(waveform_b64 or ""),
+            }],
+        }
+        if reply_to_message_id:
+            payload["message_reference"] = {"message_id": str(reply_to_message_id), "fail_if_not_exists": False}
+        r3 = requests.post(
+            f"https://discord.com/api/v9/channels/{channel_id}/messages",
+            headers=headers,
+            json=payload,
+            timeout=20,
+        )
+        if r3.status_code in (200, 201):
+            return {"ok": True, "status_code": r3.status_code, "message": r3.json() or {}, "error": ""}
+        return {"ok": False, "status_code": r3.status_code, "message": {}, "error": f"Voice message post failed ({r3.status_code}): {r3.text[:200]}"}
+    except Exception as e:
+        return {"ok": False, "status_code": 0, "message": {}, "error": str(e)}

@@ -1,14 +1,12 @@
 """
 commands/__init__.py — Central Command Router & Dispatcher for STORM GOD
 """
-import os
-import uuid
-from utils import send_image_to_discord, send_text_to_discord
-from image_renderer import generate_glass_card, generate_help_card
+from utils import is_owner_authorized, safe_session_user, send_image_to_discord, send_text_to_discord
+from .ascii_ui import send_ascii_animated, strip_emojis
 
 from .help_command import get_help_manifest, handle_unknown_command
 from .core_commands import (
-    handle_ping, handle_status, handle_prefix, handle_say, handle_cid, handle_uid
+    handle_ping, handle_status, handle_prefix, handle_mode, handle_say, handle_cid, handle_uid
 )
 from .catcher_commands import handle_dark, handle_cooldown, handle_stop
 from .prompt_commands import handle_prompt_action
@@ -28,11 +26,33 @@ from .video_command import (
 )
 from cog_manager import CogContext, get_cog_manager, handle_cog_command
 from .utility_commands import handle_afk, handle_snipe, handle_autoreply, handle_donate
+from .voice_engine import handle_vc_join, handle_vc_leave, handle_voice_message
 from .sticker_commands import handle_add_sticker, handle_sticker_collection, handle_send_sticker
 from .emoji_commands import handle_emoji_send, handle_emoji_list, handle_emoji_search
 
+# Commands that modify system settings, read/mutate private vault/triggers, or execute admin actions remain owner-only in Public mode
+_OWNER_ONLY_CMDS = {
+    "purge", "purgeall", "prefix", "allow", "block", "mode", "public", "private",
+    "cog", "cogs", "plugin", "plugins", "say", "afk", "away",
+    "save", "saved", "saves", "savedlist",
+    "autoreply", "ar", "autoresponder", "trigger", "triggers",
+    "dark", "stop", "cooldown", "mq", "mquality", "quality", "vq", "vquality", "add",
+}
+
+
 def dispatch_command(cmd, args, content, prefix, state, token, channel_id, author_id, author_name, bot, update_state_func, guild_id=None, raw_msg=None):
     cmd = cmd.lower()
+    sub0 = args[1].lower() if len(args) > 1 else ""
+    is_owner_only = (cmd in _OWNER_ONLY_CMDS) or (cmd in ("snipe", "snip") and sub0 in ("on", "off", "enable", "disable"))
+
+    if is_owner_only:
+        bot_uid = str((safe_session_user(getattr(bot, "gateway", None)) or {}).get("id") or "")
+        if not is_owner_authorized(author_id, token, self_id=bot_uid or None):
+            lines = [
+                f"Command '{prefix}{cmd}' is owner-only in PUBLIC mode.",
+                "Ask the account owner or switch back to PRIVATE.",
+            ]
+            return lines, "OWNER ONLY COMMAND", f"Command `{prefix}{cmd}` is restricted to the account owner."
 
     # ── PLUG-AND-PLAY COG MANAGER ──
     if cmd in ["cog", "cogs", "plugin", "plugins"]:
@@ -61,6 +81,12 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
 
     elif cmd == "prefix":
         return handle_prefix(bot, token, channel_id, state, args, update_state_func)
+
+    elif cmd == "mode":
+        return handle_mode(bot, token, channel_id, state, args, update_state_func)
+
+    elif cmd in ("public", "private"):
+        return handle_mode(bot, token, channel_id, state, [cmd, cmd], update_state_func)
 
     elif cmd == "say":
         return handle_say(bot, token, channel_id, content, prefix, args)
@@ -107,8 +133,18 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
         return handle_snipe(bot, token, channel_id, args, state, update_state_func)
 
     # ── AUTOREPLY ──
-    elif cmd in ["autoreply", "ar", "autoresponder"]:
+    elif cmd in ["autoreply", "ar", "autoresponder", "trigger", "triggers"]:
         return handle_autoreply(bot, token, channel_id, args, state, update_state_func)
+
+    # ── VOICE MESSAGES & VC CONTROLS ──
+    elif cmd in ["vmsg", "voicemsg", "vm", "sendvoice"]:
+        return handle_voice_message(bot, token, channel_id, args, state, author_id, raw_msg=raw_msg)
+
+    elif cmd in ["vcjoin", "vcconnect", "joinvc"]:
+        return handle_vc_join(bot, token, channel_id, args, state, author_id, guild_id=guild_id)
+
+    elif cmd in ["vcleave", "vcdisc", "vcdc", "leavevc"]:
+        return handle_vc_leave(bot, token, channel_id, args, state, guild_id=guild_id)
 
     # ── DONATE ──
     elif cmd in ["donate", "donations", "tip", "support"]:
@@ -161,13 +197,13 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
         if not state.get("music_enabled", True):
             lines = ["MUSIC MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
             return lines, "MUSIC DISABLED", "Music player module is currently disabled in settings."
-        return handle_music_play(bot, token, channel_id, args, state, author_id)
+        return handle_music_play(bot, token, channel_id, args, state, author_id, guild_id=guild_id)
 
-    elif cmd in ["vcmusic", "vcaudio"]:
+    elif cmd in ["vcmusic", "vcaudio", "vcplay"]:
         if not state.get("vcmusic_enabled", True):
             lines = ["VC MUSIC MODULE DISABLED", "──────────────────────────────────────────", "Status: MODULE IS OFF"]
             return lines, "VC MUSIC DISABLED", "Voice channel music module is currently disabled in settings."
-        return handle_vcmusic(bot, token, channel_id, args, state)
+        return handle_vcmusic(bot, token, channel_id, args, state, author_id=author_id, guild_id=guild_id)
 
     elif cmd in ["vcvideo", "vcstream"]:
         if not state.get("vcmusic_enabled", True):
@@ -209,11 +245,11 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
     elif cmd in ["mqueue", "queue"]:
         return handle_music_queue(bot, token, channel_id, args, state)
 
-    elif cmd in ["mstop", "stopmusic"]:
-        return handle_music_stop(bot, token, channel_id, state)
+    elif cmd in ["mstop", "stopmusic", "vcstop"]:
+        return handle_music_stop(bot, token, channel_id, state, guild_id=guild_id)
 
     elif cmd in ["skip", "mskip"]:
-        return handle_music_skip(bot, token, channel_id, state)
+        return handle_music_skip(bot, token, channel_id, state, guild_id=guild_id)
 
     # ── PLUG-AND-PLAY COGS (e.g. .save, .saved, custom cogs) ──
     cog_ctx = CogContext(
@@ -265,27 +301,18 @@ def execute(content, prefix, state, token, channel_id, author_id, author_name, b
     if lines is None and card_title is None and text_msg is None:
         return
 
+    reply_mid = str((raw_msg or {}).get("id") or "") or None
     if lines and card_title:
-        tmp_name = os.path.join("downloads", f".card_{uuid.uuid4().hex[:10]}.png")
-        file_path = None
-        try:
-            # Use specialized help renderer for help commands
-            if card_title in ["STORM GOD HELP CENTER"] or "COMMAND CENTER" in (card_title or ""):
-                file_path = generate_help_card(card_title, lines, output_filename=tmp_name)
-            else:
-                file_path = generate_glass_card(card_title, lines, output_filename=tmp_name)
-            sent = send_image_to_discord(token, channel_id, file_path, content="", components=components, auto_delete_delay=auto_delete_delay)
-            if not sent and text_msg:
-                send_text_to_discord(token, channel_id, text_msg, bot=bot)
-        except Exception as e:
-            print(f"[STORMGOD COMMANDS] Execution error: {e}")
-            if text_msg:
-                send_text_to_discord(token, channel_id, text_msg, bot=bot)
-        finally:
-            if file_path and os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except OSError:
-                    pass
+        send_ascii_animated(
+            token,
+            channel_id,
+            cmd,
+            card_title,
+            lines,
+            extra_text=text_msg or "",
+            bot=bot,
+            reply_to_message_id=reply_mid if guild_id else None,
+            guild_id=guild_id,
+        )
     elif text_msg:
-        send_text_to_discord(token, channel_id, text_msg, bot=bot)
+        send_text_to_discord(token, channel_id, strip_emojis(text_msg), bot=bot)

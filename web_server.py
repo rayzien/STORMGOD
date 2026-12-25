@@ -6,10 +6,12 @@ import http.server
 import json
 import os
 import queue
+import re
 import threading
 import time
 import webbrowser
 from urllib.parse import parse_qs, unquote, urlparse
+import utils
 from utils import is_token_key, normalize_token, read_config, write_config
 
 # SIGNATURE: DEPLOYED_BY_RAYZIEN_SECURE_HASH_8F3B92
@@ -27,6 +29,10 @@ MEDIA_STATE = {"status": "IDLE", "active": 0, "failed": 0, "last_title": ""}
 _MEDIA_LOCK = threading.Lock()
 CMD_ACTIVITY = {"status": "IDLE", "current": "", "author": "", "time": "", "history": []}
 _CMD_LOCK = threading.Lock()
+SENT_REPLIES = []
+_REPLIES_LOCK = threading.Lock()
+ACTIVITY_FEED = []
+_ACTIVITY_LOCK = threading.Lock()
 HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
 _DISCORD_RESP_CACHE = {}  # (tok_hash, cache_key) -> (ts, payload)
 _DISCORD_CACHE_LOCK = threading.RLock()
@@ -200,6 +206,21 @@ def _resolve_request_token(qs, fallback_to_saved=True):
     return _first_configured_token(read_config())
 
 
+def _resolve_token_from_payload(data, fallback_to_saved=True):
+    data = data if isinstance(data, dict) else {}
+    if isinstance(data.get("token"), str) and normalize_token(data.get("token")):
+        return normalize_token(data.get("token"))
+    slot_raw = str(data.get("slot") or "").strip()
+    if slot_raw.isdigit():
+        slot_num = int(slot_raw)
+        t_key = "token" if slot_num == 1 else f"token{slot_num}"
+        cfg = read_config()
+        return normalize_token(cfg.get(t_key) if isinstance(cfg.get(t_key), str) else "")
+    if not fallback_to_saved:
+        return ""
+    return _first_configured_token(read_config())
+
+
 def _should_redact_tokens():
     return (
         os.environ.get("RENDER", "").strip().lower() == "true"
@@ -322,15 +343,79 @@ def get_sf_time_str():
     sf_time = now_utc - timedelta(hours=8)
     return sf_time.strftime("%H:%M:%S")
 
-def add_log(msg):
+def add_log(msg, record_feed=True):
     global _loop
     t_str = get_sf_time_str()
     log_entry = {"time": t_str, "msg": msg}
     LOGS.append(log_entry)
     if len(LOGS) > 500:
         LOGS.pop(0)
-    
+    if record_feed:
+        record_activity("SYS", str(msg), status="INFO")
     _broadcast(json.dumps({"type": "log", "data": log_entry}))
+
+
+def record_activity(kind, summary, detail="", status="INFO"):
+    """Records a live engine activity item for the homepage timeline."""
+    t_str = get_sf_time_str()
+    entry = {
+        "kind": str(kind or "SYS").upper()[:12],
+        "summary": str(summary or "")[:120],
+        "detail": str(detail or "")[:160],
+        "status": str(status or "INFO").upper()[:16],
+        "time": t_str,
+    }
+    with _ACTIVITY_LOCK:
+        ACTIVITY_FEED.insert(0, entry)
+        if len(ACTIVITY_FEED) > 80:
+            del ACTIVITY_FEED[80:]
+    _broadcast(json.dumps({"type": "activity", "data": get_activity_feed(limit=40)}))
+    return entry
+
+
+def get_activity_feed(limit=40):
+    with _ACTIVITY_LOCK:
+        return list(ACTIVITY_FEED[:limit])
+
+
+def record_sent_reply(kind, author_name, author_id, channel_id, guild_id, trigger, prompt_snippet, reply_text, status="SENT"):
+    """Records an outbound AFK or Trigger reply for live homepage display."""
+    t_str = get_sf_time_str()
+    entry = {
+        "kind": str(kind or "AFK").upper()[:12],
+        "author_name": str(author_name or "Unknown")[:48],
+        "author_id": str(author_id or ""),
+        "channel_id": str(channel_id or ""),
+        "guild_id": str(guild_id or ""),
+        "trigger": str(trigger or "")[:48],
+        "prompt_snippet": str(prompt_snippet or "").replace("\n", " ")[:140],
+        "reply_text": str(reply_text or "").replace("\n", " ")[:200],
+        "status": str(status or "SENT").upper()[:16],
+        "time": t_str,
+    }
+    with _REPLIES_LOCK:
+        SENT_REPLIES.insert(0, entry)
+        if len(SENT_REPLIES) > 60:
+            del SENT_REPLIES[60:]
+    record_activity(
+        entry["kind"],
+        f"Replied to @{entry['author_name']} ({entry['trigger'] or 'DM'})",
+        entry["reply_text"],
+        status=entry["status"],
+    )
+    _broadcast(json.dumps({"type": "sent_replies", "data": get_sent_replies(limit=40)}))
+    return entry
+
+
+def get_sent_replies(limit=40):
+    with _REPLIES_LOCK:
+        return list(SENT_REPLIES[:limit])
+
+
+def clear_sent_replies():
+    with _REPLIES_LOCK:
+        SENT_REPLIES.clear()
+    _broadcast(json.dumps({"type": "sent_replies", "data": []}))
 
 def add_log_structured(name, rarity, image_url="", details="", bot_source="STORMGOD", status="success"):
     t_str = get_sf_time_str()
@@ -497,6 +582,8 @@ def _build_state_snapshot():
         "accounts": ACCOUNTS_STATE,
         "media": get_media_stats(),
         "cmd_activity": get_cmd_activity(),
+        "sent_replies": get_sent_replies(limit=40),
+        "activity": get_activity_feed(limit=40),
         "ws_port": _ACTIVE_WS_PORT,
     }
 
@@ -538,6 +625,8 @@ async def _ws_handler(websocket):
         await websocket.send(json.dumps({"type": "accounts_status", "data": ACCOUNTS_STATE}))
         await websocket.send(json.dumps({"type": "media_stats", "data": get_media_stats()}))
         await websocket.send(json.dumps({"type": "cmd_activity", "data": get_cmd_activity()}))
+        await websocket.send(json.dumps({"type": "sent_replies", "data": get_sent_replies(limit=40)}))
+        await websocket.send(json.dumps({"type": "activity", "data": get_activity_feed(limit=40)}))
 
         async for message in websocket:
             try:
@@ -599,6 +688,14 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
+
+    def _send_json(self, code, payload):
+        self.send_response(code)
+        self.send_header("Content-type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
 
     def _clean_path(self):
         return urlparse(self.path).path or "/"
@@ -735,6 +832,8 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                     {"type": "accounts_status", "data": snap["accounts"]},
                     {"type": "media_stats", "data": snap["media"]},
                     {"type": "cmd_activity", "data": snap["cmd_activity"]},
+                    {"type": "sent_replies", "data": snap["sent_replies"]},
+                    {"type": "activity", "data": snap["activity"]},
                 ]
                 for frame in init_frames:
                     payload = f"data: {json.dumps(frame)}\n\n".encode("utf-8")
@@ -768,7 +867,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/suser/status"):
-            from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path).query)
             job_id = (qs.get("job_id", [""])[0] or "").strip()
             from cogs import suser as suser_cog
@@ -783,7 +881,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/suser"):
-            from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path).query)
             scope = (qs.get("scope", ["all"])[0] or "all").strip().lower()
             query = (qs.get("q", [""])[0] or "").strip()
@@ -947,10 +1044,25 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/commands"):
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(get_cmd_activity()).encode("utf-8"))
+            self._send_json(200, get_cmd_activity())
+            return
+
+        if self.path.startswith("/api/replies"):
+            self._send_json(200, {"ok": True, "items": get_sent_replies(limit=40)})
+            return
+
+        if self.path.startswith("/api/activity"):
+            self._send_json(200, {"ok": True, "items": get_activity_feed(limit=60)})
+            return
+
+        if self.path.startswith("/api/vc"):
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            tok = _resolve_request_token(qs, fallback_to_saved=False) or None
+            try:
+                from commands.voice_engine import VOICE_MANAGER
+                self._send_json(200, {"ok": True, "sessions": VOICE_MANAGER.status(token=tok)})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "sessions": [], "error": str(e)})
             return
 
         if self.path.startswith("/api/saved"):
@@ -977,6 +1089,43 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"total": 0, "items": [], "error": str(e)}).encode("utf-8"))
                 return
             self.wfile.write(json.dumps({"total": 0, "items": []}).encode("utf-8"))
+            return
+
+        if self.path.startswith("/api/media/file"):
+            import mimetypes
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            media_type = (qs.get("type", ["music"])[0] or "music").strip().lower()
+            raw_file = (qs.get("file", [""])[0] or "").strip()
+            if media_type not in ("music", "video") or not raw_file:
+                self._send_json(400, {"ok": False, "error": "Invalid type or filename."})
+                return
+            if any(c in raw_file for c in ("\r", "\n", "\x00", "/", "\\")) or raw_file.startswith(".") or raw_file in (".", ".."):
+                self._send_json(403, {"ok": False, "error": "Forbidden path."})
+                return
+            try:
+                from commands.media_engine import DOWNLOAD_DIRS
+                base_dir = os.path.realpath(DOWNLOAD_DIRS[media_type])
+                target_path = os.path.realpath(os.path.join(base_dir, raw_file))
+                if not (os.path.normcase(target_path).startswith(os.path.normcase(base_dir) + os.sep) and os.path.isfile(target_path)):
+                    self._send_json(404 if os.path.normcase(target_path).startswith(os.path.normcase(base_dir) + os.sep) else 403, {"ok": False, "error": "File not found."})
+                    return
+                ctype = mimetypes.guess_type(target_path)[0] or "application/octet-stream"
+                safe_disp = re.sub(r'[\r\n\x00"]+', "_", os.path.basename(target_path))
+                size = os.path.getsize(target_path)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with open(target_path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
             return
 
         if self.path.startswith("/api/media/history"):
@@ -1040,7 +1189,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/discord/guilds"):
-            from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             token = _resolve_request_token(qs)
             force_ref = (qs.get("refresh", [""])[0] or "").strip().lower() in ("1", "true")
@@ -1075,7 +1223,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/discord/channels"):
-            from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             guild_id = (qs.get("guild_id", [""])[0] or "").strip()
             token = _resolve_request_token(qs)
@@ -1102,7 +1249,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if self.path.startswith("/api/discord/user_profile"):
             from datetime import datetime, timezone
-            from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             uid = (qs.get("id", [""])[0] or "").strip()
             guild_id = (qs.get("guild_id", [""])[0] or "").strip()
@@ -1212,7 +1358,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/discord/user"):
-            from urllib.parse import parse_qs, urlparse
             qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             uid = (qs.get("id", [""])[0] or "").strip()
             token = _first_configured_token(read_config())
@@ -1238,7 +1383,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if self.path.startswith("/api/discord/me"):
-            from urllib.parse import parse_qs, urlparse
             query_components = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             token = _resolve_request_token(query_components)
 
@@ -1297,6 +1441,12 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                             if p and r:
                                 clean.append({"phrase": p, "reply": r})
                     updates["custom_phrases"] = json.dumps(clean)
+                    try:
+                        from commands import utility_commands as _uc
+                        _uc.AUTOREPLY_DATA["triggers"] = {it["phrase"].lower(): it["reply"] for it in clean}
+                        _uc.save_autoreplies(_uc.AUTOREPLY_DATA)
+                    except Exception:
+                        pass
 
                 # Sync to local config.txt and Supabase storm_config (category='afk')
                 write_config(updates)
@@ -1425,10 +1575,234 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if self.path.startswith("/api/history/clear"):
             clear_history()
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
+            self._send_json(200, {"ok": True})
+            return
+
+        if self.path.startswith("/api/replies/clear"):
+            clear_sent_replies()
+            self._send_json(200, {"ok": True})
+            return
+
+        if self.path.startswith("/api/media/extract"):
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            target = str(data.get("target") or data.get("url") or "").strip()
+            if not target:
+                self._send_json(400, {"ok": False, "error": "Provide a URL or search query."})
+                return
+            try:
+                from commands.media_engine import is_url, perform_media_search
+                from commands.music_command import extract_audio_info
+                if is_url(target):
+                    from cogs.extract import extract_videos_from_url
+                    ex = extract_videos_from_url(target)
+                    items = []
+                    for s in (ex.get("items") or []):
+                        stream_u = s.get("url") or s.get("dl_target") or ""
+                        if not stream_u:
+                            continue
+                        items.append({
+                            "title": ex.get("title") or s.get("label") or target,
+                            "url": stream_u,
+                            "kind": s.get("kind") or "stream",
+                            "quality": s.get("quality") or "auto",
+                            "source": ex.get("source") or "Web",
+                            "referer": target,
+                        })
+                    if not items:
+                        aud = extract_audio_info(target, quality="high")
+                        if aud and aud.get("audio_url"):
+                            items.append({
+                                "title": aud.get("title") or target,
+                                "url": aud["audio_url"],
+                                "kind": f"audio/{aud.get('ext', 'm4a')}",
+                                "quality": aud.get("quality_label") or "high",
+                                "source": aud.get("source") or "Web",
+                                "referer": target,
+                            })
+                    record_activity("EXTRACT", f"Extracted {len(items)} stream(s)", target[:120], "DONE" if items else "EMPTY")
+                    self._send_json(200, {"ok": bool(items), "title": ex.get("title") or target, "items": items, "error": ex.get("error", "") if not items else ""})
+                else:
+                    results, _, src = perform_media_search(target, max_results=6)
+                    record_activity("EXTRACT", f"Found {len(results)} result(s) for '{target}'", src, "DONE")
+                    self._send_json(200, {"ok": bool(results), "title": target, "source": src, "items": results, "error": "" if results else "No results found."})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+            return
+
+        if self.path.startswith("/api/media/download"):
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            target = str(data.get("target") or data.get("url") or "").strip()
+            media_type = str(data.get("media_type") or "music").strip().lower()
+            quality = str(data.get("quality") or ("high" if media_type == "music" else "720p")).strip()
+            referer = str(data.get("referer") or "").strip()
+            if media_type not in ("music", "video") or not target:
+                self._send_json(400, {"ok": False, "error": "Provide target and media_type (music|video)."})
+                return
+            active_inc = False
+            try:
+                from urllib.parse import quote_plus as _url_quote_plus
+                from commands.media_engine import download_media, record_download_history
+                update_media_status(status="DOWNLOADING", active_delta=1, last_title=target[:60])
+                active_inc = True
+                res = download_media(target, media_type=media_type, quality=quality, referer=referer)
+                update_media_status(status="ERROR" if not res.get("ok") else "IDLE", active_delta=-1, failed_delta=0 if res.get("ok") else 1, last_title=(res.get("title") or target)[:60])
+                active_inc = False
+                if not res.get("ok"):
+                    record_activity("MEDIA", f"{media_type} download failed", res.get("error", ""), "ERROR")
+                    self._send_json(422, {"ok": False, "error": res.get("error") or "Download failed."})
+                    return
+                record_download_history(media_type, res, channel_id="web")
+                rel_dl = f"/api/media/file?type={media_type}&file={_url_quote_plus(res['filename'])}"
+                record_activity("MEDIA", f"Downloaded {media_type}: {res.get('title', '')}", res.get("size_str", ""), "DONE")
+                self._send_json(200, {
+                    "ok": True,
+                    "title": res.get("title"),
+                    "filename": res.get("filename"),
+                    "media_type": media_type,
+                    "size_str": res.get("size_str"),
+                    "duration_str": res.get("duration_str"),
+                    "source": res.get("source"),
+                    "download_url": rel_dl,
+                })
+            except Exception as e:
+                if active_inc:
+                    update_media_status(status="ERROR", active_delta=-1, failed_delta=1)
+                self._send_json(500, {"ok": False, "error": str(e)})
+            return
+
+        if self.path.startswith("/api/media/voice"):
+            import tempfile
+            data, err_code, err_msg = self._read_json_body(max_bytes=16_000_000)
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            token = _resolve_token_from_payload(data)
+            channel_id = str(data.get("channel_id") or "").strip()
+            target = str(data.get("target") or data.get("query") or "").strip()
+            audio_b64 = str(data.get("audio_b64") or "").strip()
+            filename = str(data.get("filename") or "recording.webm").strip()
+            reply_id = str(data.get("reply_to_message_id") or "").strip() or None
+            if not token or not channel_id.isdigit():
+                self._send_json(400, {"ok": False, "error": "Configured Discord token and numeric channel_id are required."})
+                return
+            try:
+                from commands import voice_engine
+                if audio_b64:
+                    import binascii
+                    if "," in audio_b64 and audio_b64.startswith("data:"):
+                        audio_b64 = audio_b64.split(",", 1)[1]
+                    try:
+                        raw_bytes = base64.b64decode(audio_b64, validate=True)
+                    except (binascii.Error, ValueError):
+                        self._send_json(400, {"ok": False, "error": "Invalid base64 audio payload."})
+                        return
+                    ext = os.path.splitext(filename)[1] or ".webm"
+                    if not re.match(r"^\.[A-Za-z0-9]{1,8}$", ext):
+                        ext = ".webm"
+                    tmp_in = None
+                    tmp_ogg = None
+                    try:
+                        with tempfile.NamedTemporaryFile(dir=BASE_DIR, prefix=".vin_", suffix=ext, delete=False) as tf:
+                            tf.write(raw_bytes)
+                            tmp_in = tf.name
+                        tmp_ogg = tmp_in + ".ogg"
+                        built = voice_engine.build_ogg_voice_message(tmp_in, out_ogg_path=tmp_ogg)
+                        if not built.get("ok"):
+                            self._send_json(422, {"ok": False, "error": built.get("error") or "Audio conversion failed."})
+                            return
+                        up = utils.send_voice_message_to_discord(
+                            token, channel_id, tmp_ogg, built["duration_secs"], built["waveform"], reply_to_message_id=reply_id
+                        )
+                        up["title"] = os.path.basename(filename)
+                        up["duration_secs"] = built["duration_secs"]
+                        record_activity(
+                            "VOICE",
+                            f"{'Sent' if up.get('ok') else 'Failed'} Voice Message ({up['title']})",
+                            f"ch:{channel_id} ({up['duration_secs']:.1f}s)" if up.get("ok") else up.get("error", ""),
+                            "DONE" if up.get("ok") else "ERROR",
+                        )
+                        self._send_json(200 if up.get("ok") else 502, up)
+                    finally:
+                        for p in (tmp_in, tmp_ogg):
+                            if p and os.path.exists(p):
+                                try:
+                                    os.remove(p)
+                                except OSError:
+                                    pass
+                    return
+
+                if not target:
+                    self._send_json(400, {"ok": False, "error": "Provide a song query/URL or uploaded audio file."})
+                    return
+                res = voice_engine.send_voice_message_from_source(token, channel_id, target, reply_to_message_id=reply_id)
+                record_activity(
+                    "VOICE",
+                    f"{'Sent' if res.get('ok') else 'Failed'} Voice Message ({res.get('title', target)})",
+                    f"ch:{channel_id}" if res.get("ok") else res.get("error", ""),
+                    "DONE" if res.get("ok") else "ERROR",
+                )
+                self._send_json(200 if res.get("ok") else 422, res)
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+            return
+
+        if self.path.startswith("/api/vc"):
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            token = _resolve_token_from_payload(data)
+            action = str(data.get("action") or "status").strip().lower()
+            channel_id = str(data.get("channel_id") or "").strip() or None
+            guild_id = str(data.get("guild_id") or "").strip() or None
+            query = str(data.get("query") or data.get("target") or "").strip()
+            if not token:
+                self._send_json(400, {"ok": False, "error": "Missing Discord token."})
+                return
+            try:
+                from commands.voice_engine import VOICE_MANAGER
+                if action == "join":
+                    sess, err = VOICE_MANAGER.join_vc(token, channel_id=channel_id, guild_id=guild_id)
+                    if not sess:
+                        record_activity("VC", "VC Join failed", err, "ERROR")
+                        self._send_json(422, {"ok": False, "error": err})
+                        return
+                    snap = sess.status_snapshot()
+                    record_activity("VC", f"Joined VC ch:{snap.get('channel_id')}", f"DAVE v{snap.get('dave_version')}", "DONE")
+                    self._send_json(200, {"ok": True, "session": snap})
+                    return
+                if action == "play":
+                    if not query:
+                        self._send_json(400, {"ok": False, "error": "Provide a song name or URL to play."})
+                        return
+                    res = VOICE_MANAGER.play_in_vc(token, query, channel_id=channel_id, guild_id=guild_id)
+                    record_activity("VC", f"VC Play: {query[:60]}", res.get("error") or f"ch:{res.get('channel_id', '')}", "DONE" if res.get("ok") else "ERROR")
+                    self._send_json(200 if res.get("ok") else 422, res)
+                    return
+                if action == "stop":
+                    n = VOICE_MANAGER.stop_playback(token, guild_id=guild_id)
+                    record_activity("VC", "Stopped VC playback", f"{n} session(s)", "DONE")
+                    self._send_json(200, {"ok": True, "stopped": n})
+                    return
+                if action == "skip":
+                    n = VOICE_MANAGER.skip_track(token, guild_id=guild_id)
+                    record_activity("VC", "Skipped VC track", f"{n} session(s)", "DONE")
+                    self._send_json(200, {"ok": True, "skipped": n})
+                    return
+                if action == "leave":
+                    n = VOICE_MANAGER.leave_vc(token, guild_id=guild_id)
+                    record_activity("VC", "Disconnected from VC", f"{n} session(s)", "DONE")
+                    self._send_json(200, {"ok": True, "left": n})
+                    return
+                self._send_json(200, {"ok": True, "sessions": VOICE_MANAGER.status(token=token)})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
             return
 
         if self.path.startswith("/api/config"):

@@ -458,6 +458,14 @@ def main_worker():
             if stop_event.is_set():
                 return None, False
 
+            from commands.voice_engine import VOICE_MANAGER
+            VOICE_MANAGER.register_gateway(token, bot)
+
+            def _on_voice_events(resp):
+                raw = getattr(resp, "raw", None)
+                if isinstance(raw, dict) and raw.get("t") in ("READY", "VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"):
+                    VOICE_MANAGER.ingest_gateway_event(token, raw)
+
             def _on_guild_members_chunk(resp):
                 if resp.event.guild_members_chunk and manager_ref[0] is not None:
                     d = (getattr(resp, "raw", None) or {}).get("d")
@@ -502,6 +510,7 @@ def main_worker():
                     web_server.add_log(f"Node #{slot_id} CONNECTED as {info['username']}.")
 
             bot.gateway.command({"function": _on_ready, "name": "READY"})
+            bot.gateway.command({"function": _on_voice_events, "name": "VOICE_EVENTS"})
             bot.gateway.command({"function": _on_guild_members_chunk, "name": "GUILD_MEMBERS_CHUNK"})
             if manager_ref[0] is not None:
                 manager_ref[0].set_gateway(slot_id, token, bot.gateway, op8_listener=True)
@@ -543,6 +552,11 @@ def main_worker():
         except Exception as e:
             web_server.add_log(f"NODE CRASHED (#{slot_id}): {e}")
         finally:
+            try:
+                from commands.voice_engine import VOICE_MANAGER
+                VOICE_MANAGER.leave_vc(token)
+            except Exception:
+                pass
             stop_event.set()
             with account_lock:
                 cur = connected_accounts.get(slot_id)

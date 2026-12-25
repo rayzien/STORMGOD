@@ -94,6 +94,42 @@ def handle_prefix(bot, token, channel_id, state, args, update_state_func):
         )
         return lines, "Prefix Config", text_msg
 
+def handle_mode(bot, token, channel_id, state, args, update_state_func):
+    """Switch selfbot command access between Private (self/allowlist) and Public (everyone)."""
+    from utils import read_config
+    prefix = state.get("prefix", ".")
+    cfg = read_config()
+    cur_mode = (cfg.get("access_mode") or "private").strip().lower()
+    if cur_mode not in ("public", "private"):
+        cur_mode = "public" if (cfg.get("listener_id") or "").strip().lower() in ("*", "all", "public") else "private"
+
+    if len(args) >= 2:
+        want = args[1].strip().lower()
+        if want in ("pub", "public", "everyone", "all", "open"):
+            update_state_func(token, {"access_mode": "public"})
+            lines = [
+                "Access Mode: PUBLIC (EVERYONE)",
+                "Non-bot users can run public utility & media cmds",
+                "Owner-only: .purge .prefix .mode .cog .afk .save .saved .trigger",
+            ]
+            return lines, "ACCESS MODE: PUBLIC", f"Access Mode switched to PUBLIC. Switch back with `{prefix}mode private`."
+        if want in ("priv", "private", "self", "owner", "lock"):
+            update_state_func(token, {"access_mode": "private"})
+            lines = [
+                "Access Mode: PRIVATE (SELF ONLY)",
+                "Only owner & listed allowed IDs can run commands",
+                f"Switch anytime: {prefix}mode public",
+            ]
+            return lines, "ACCESS MODE: PRIVATE", f"Access Mode switched to PRIVATE."
+
+    lines = [
+        f"Current Mode: {cur_mode.upper()}",
+        f"Set Private:  {prefix}mode private",
+        f"Set Public:   {prefix}mode public",
+    ]
+    return lines, "ACCESS MODE", f"Current Access Mode: `{cur_mode.upper()}` (`{prefix}mode private` | `{prefix}mode public`)."
+
+
 def handle_say(bot, token, channel_id, content, prefix, args):
     if len(args) > 1:
         msg_to_send = content[len(prefix) + 4:].strip()

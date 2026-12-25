@@ -1692,6 +1692,778 @@ def test_render_supabase_only_loads_and_persists_tokens_without_discord_token_en
         supabase_db.invalidate_cache()
 
 
+def test_media_extraction_resolve_prefixes_and_soundcloud_fallback(monkeypatch, tmp_path):
+    from commands import media_engine, music_command
+
+    # 1. resolve_search_target preserves yt-dlp search schemes and maps sc:/yt:/etc.
+    assert media_engine.resolve_search_target("scsearch1:lofi")[0] == "scsearch1:lofi"
+    assert media_engine.resolve_search_target("sc:lofi")[0] == "scsearch25:lofi"
+    assert media_engine.resolve_search_target("sc:lofi", max_results=1)[0] == "scsearch1:lofi"
+
+    opts = media_engine._build_ydl_base_opts("https://youtube.com/watch?v=123", referer="https://example.com/")
+    assert "android_vr" in opts["extractor_args"]["youtube"]["player_client"]
+    assert opts["http_headers"]["Referer"] == "https://example.com/"
+
+    # 2. extract_audio_info falls back to scsearch1 when plain YouTube lookup fails
+    tried = []
+
+    class _FakeYDL:
+        def __init__(self, ydl_opts):
+            self.opts = ydl_opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, target, download=False):
+            tried.append(target)
+            if target.startswith("ytsearch1:"):
+                raise RuntimeError("Sign in to confirm you're not a bot")
+            if target.startswith("scsearch1:"):
+                return {
+                    "id": "sc99",
+                    "title": "Nujabes Lofi",
+                    "uploader": "ChilledBeat",
+                    "duration": 140,
+                    "view_count": 5000,
+                    "webpage_url": "https://soundcloud.com/test/lofi",
+                    "url": "https://cf-media.sndcdn.com/stream.mp3",
+                    "abr": 128,
+                    "acodec": "mp3",
+                    "ext": "mp3",
+                }
+            return None
+
+    import subprocess
+    import yt_dlp
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", _FakeYDL)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    info = music_command.extract_audio_info("nujabes beats")
+    assert info is not None
+    assert info["url"] == "https://soundcloud.com/test/lofi"
+    assert info["audio_url"] == "https://cf-media.sndcdn.com/stream.mp3"
+    assert tried[0] == "ytsearch1:nujabes beats"
+    assert any(t == "scsearch1:nujabes beats" for t in tried)
+
+    # 3. Direct sc: query goes straight to scsearch1 without ytsearch1 prefix corruption
+    tried.clear()
+    sc_info = music_command.extract_audio_info("sc:midnight vibes")
+    assert sc_info is not None
+    assert tried[0] == "scsearch1:midnight vibes"
+
+    # 4. Download URL builder uses RENDER_EXTERNAL_URL safely
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://stormgod.onrender.com/")
+    dl_url = media_engine.build_media_download_url("music", "My Track [abc].mp3")
+    assert dl_url == "https://stormgod.onrender.com/api/media/file?type=music&file=My+Track+%5Babc%5D.mp3"
+
+
+def test_voice_message_build_waveform_and_discord_upload(tmp_path, monkeypatch):
+    import base64
+    import os
+    import shutil
+    import subprocess
+    import requests
+    from commands import voice_engine
+
+    # Generate tiny real WAV sample using ffmpeg if installed, otherwise stub
+    assert shutil.which("ffmpeg"), "ffmpeg required on dev/CI for audio transcoding"
+    wav_path = tmp_path / "sample.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+            str(wav_path),
+        ],
+        check=True,
+    )
+
+    built = voice_engine.build_ogg_voice_message(str(wav_path))
+    try:
+        assert built["ok"] is True
+        assert os.path.exists(built["ogg_path"])
+        assert 0.1 <= built["duration_secs"] <= 1.5
+        wf_bytes = base64.b64decode(built["waveform"])
+        assert 1 <= len(wf_bytes) <= 256
+        assert max(wf_bytes) > 0
+
+        calls = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, **kwargs):
+            calls.append(("POST", url, headers or {}, json))
+            if url.endswith("/attachments"):
+                return SimpleNamespace(
+                    status_code=200,
+                    text="{}",
+                    json=lambda: {
+                        "attachments": [{
+                            "id": 0,
+                            "upload_url": "https://upload.example.invalid/signed/voice.ogg",
+                            "upload_filename": "abcd/voice-message.ogg",
+                        }]
+                    },
+                )
+            if url.endswith("/messages"):
+                return SimpleNamespace(
+                    status_code=200,
+                    text="{}",
+                    json=lambda: {"id": "998877", "flags": json["flags"], "attachments": json["attachments"]},
+                )
+            raise AssertionError(f"Unexpected POST url: {url}")
+
+        def fake_put(url, headers=None, data=None, timeout=None, **kwargs):
+            calls.append(("PUT", url, headers or {}, len(data)))
+            return SimpleNamespace(status_code=200, text="")
+
+        monkeypatch.setattr(requests, "post", fake_post)
+        monkeypatch.setattr(requests, "put", fake_put)
+
+        res = utils.send_voice_message_to_discord(
+            "voice.user.tok",
+            "12345",
+            built["ogg_path"],
+            built["duration_secs"],
+            built["waveform"],
+        )
+        assert res["ok"] is True
+        assert len(calls) == 3
+        assert calls[0][1].endswith("/channels/12345/attachments")
+        assert calls[1][0] == "PUT" and calls[1][2]["Content-Type"] == "audio/ogg"
+        assert "Authorization" not in calls[1][2]
+        assert calls[2][3]["flags"] == 8192
+        assert calls[2][3]["attachments"][0]["uploaded_filename"] == "abcd/voice-message.ogg"
+        assert calls[2][3]["attachments"][0]["waveform"] == built["waveform"]
+    finally:
+        if built.get("ogg_path") and os.path.exists(built["ogg_path"]):
+            os.remove(built["ogg_path"])
+
+
+def test_voice_engine_ogg_opus_demuxer_aead_and_dave_protocol():
+    import io
+    import struct
+    import subprocess
+    import nacl.secret
+    from commands import voice_engine
+
+    # 1. Pure-Python Ogg Opus frame demuxer strips OpusHead/OpusTags and emits ~10 20ms frames for 0.2s
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2",
+            "-c:a", "libopus", "-b:a", "96k", "-ar", "48000", "-ac", "2",
+            "-frame_duration", "20", "-page_duration", "20000", "-f", "ogg", "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    frames = list(voice_engine.iter_ogg_opus_frames(io.BytesIO(proc.stdout)))
+    assert len(frames) >= 8
+    assert all(not f.startswith(b"OpusHead") and not f.startswith(b"OpusTags") for f in frames)
+
+    # 2. AEAD xchacha20_poly1305_rtpsize packet encryption round-trip matches Discord Voice spec
+    secret = b"\x11" * 32
+    header = struct.pack(">BBHII", 0x80, 0x78, 7, 960, 4242)
+    pkt = voice_engine.encrypt_rtp_aead_xchacha20_poly1305_rtpsize(secret, header, b"opus_payload", nonce_counter=99)
+    assert pkt[:12] == header
+    assert pkt[-4:] == struct.pack(">I", 99)
+    nonce24 = pkt[-4:] + b"\x00" * 20
+    pt = nacl.secret.Aead(secret).decrypt(pkt[12:-4], header, nonce24)
+    assert pt == b"opus_payload"
+
+    # 3. VoiceManager tracks READY & VOICE_STATE_UPDATE / VOICE_SERVER_UPDATE cleanly
+    mgr = voice_engine.VoiceManager()
+    mgr.ingest_gateway_event(
+        "tok.vc.1",
+        {
+            "t": "READY",
+            "d": {
+                "user": {"id": "100"},
+                "guilds": [{
+                    "id": "555",
+                    "voice_states": [{"guild_id": "555", "user_id": "200", "channel_id": "999", "session_id": "s1"}],
+                }],
+            },
+        },
+    )
+    assert mgr.find_user_voice_channel("tok.vc.1", "200") == ("555", "999")
+    mgr.ingest_gateway_event(
+        "tok.vc.1",
+        {"t": "VOICE_STATE_UPDATE", "d": {"guild_id": "555", "user_id": "200", "channel_id": None, "session_id": "s1"}},
+    )
+    assert mgr.find_user_voice_channel("tok.vc.1", "200") is None
+
+
+def test_web_media_file_download_extract_voice_and_vc_endpoints(tmp_path, monkeypatch):
+    import base64
+    import io
+    import json
+    import subprocess
+    import threading
+    import urllib.error
+    import urllib.request
+    import wave
+
+    from commands import media_engine, voice_engine
+
+    cfg_path = tmp_path / "config.txt"
+    cfg_path.write_text("token=tok.web.media\nprefix=.\n", encoding="utf-8")
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: False)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+    monkeypatch.setattr(web_server, "BASE_DIR", str(tmp_path))
+
+    music_dir = tmp_path / "downloads" / "music"
+    video_dir = tmp_path / "downloads" / "video"
+    music_dir.mkdir(parents=True, exist_ok=True)
+    video_dir.mkdir(parents=True, exist_ok=True)
+    sample_mp3 = music_dir / "track_demo.mp3"
+    sample_mp3.write_bytes(b"ID3DEMOAUDIO")
+    monkeypatch.setitem(media_engine.DOWNLOAD_DIRS, "music", str(music_dir))
+    monkeypatch.setitem(media_engine.DOWNLOAD_DIRS, "video", str(video_dir))
+
+    monkeypatch.setattr(
+        voice_engine,
+        "send_voice_message_from_source",
+        lambda token, channel_id, target, reply_to_message_id=None, referer="": {
+            "ok": True,
+            "status_code": 200,
+            "title": str(target),
+            "duration_secs": 1.25,
+            "message": {"id": "9001", "flags": 8192},
+        },
+    )
+    monkeypatch.setattr(
+        utils,
+        "send_voice_message_to_discord",
+        lambda tok, cid, ogg_path, duration_secs, waveform_b64, reply_to_message_id=None, timeout=120: {
+            "ok": True,
+            "status_code": 200,
+            "message": {"id": "9002", "flags": 8192},
+            "error": "",
+        },
+    )
+    monkeypatch.setattr(
+        media_engine,
+        "perform_media_search",
+        lambda q, max_results=5, timeout=30: (
+            [{"title": "Test Track", "uploader": "Artist", "duration_str": "0:30", "url": "https://youtu.be/abc", "source": "YouTube"}],
+            q,
+            "YouTube",
+        ),
+    )
+    monkeypatch.setattr(
+        voice_engine.VOICE_MANAGER,
+        "join_vc",
+        lambda token, channel_id=None, guild_id=None, user_id=None, timeout=15.0: (
+            SimpleNamespace(status_snapshot=lambda: {"guild_id": "111", "channel_id": str(channel_id or "222"), "dave_version": 1, "dave_ready": True, "playing": False, "title": "", "queue_len": 0, "mode": "aead_xchacha20_poly1305_rtpsize"}),
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        voice_engine.VOICE_MANAGER,
+        "play_in_vc",
+        lambda token, query, channel_id=None, guild_id=None, user_id=None, quality="high": {
+            "ok": True,
+            "channel_id": str(channel_id or "222"),
+            "dave_version": 1,
+            "track": {"title": "Played Track", "duration_str": "0:30", "source": "YouTube"},
+        },
+    )
+    monkeypatch.setattr(voice_engine.VOICE_MANAGER, "status", lambda token=None: [{"guild_id": "111", "channel_id": "222", "dave_ready": True}])
+
+    httpd = web_server._StormThreadingHTTPServer(("127.0.0.1", 0), web_server.CustomHTTPRequestHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        # 1. File download serves real bytes & blocks path traversal
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/media/file?type=music&file=track_demo.mp3", timeout=5) as r:
+            assert r.status == 200
+            assert r.read() == b"ID3DEMOAUDIO"
+
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/media/file?type=music&file=../../config.txt", timeout=5)
+            assert False, "Expected traversal to be rejected"
+        except urllib.error.HTTPError as he:
+            assert he.code in (400, 403, 404)
+
+        # 2. Extract API returns results for query
+        req_ext = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/media/extract",
+            data=json.dumps({"target": "lofi beat"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ext, timeout=5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            assert d["ok"] is True
+            assert len(d["items"]) >= 1
+
+        # 3. Voice Message endpoint (query target AND uploaded audio_b64)
+        req_vm = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/media/voice",
+            data=json.dumps({"channel_id": "1586006917699076208", "target": "test song"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_vm, timeout=5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            assert d["ok"] is True
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x01\x02" * 6000)
+        req_vm_up = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/media/voice",
+            data=json.dumps({
+                "channel_id": "1586006917699076208",
+                "audio_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                "filename": "clip.wav",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_vm_up, timeout=10) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            assert d["ok"] is True
+
+        # 4. VC API status & join/play
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/vc", timeout=5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            assert d["ok"] is True and len(d["sessions"]) == 1
+
+        req_vc = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/vc",
+            data=json.dumps({"action": "play", "channel_id": "1586006725654356230", "query": "lofi"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_vc, timeout=5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            assert d["ok"] is True
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_afk_triggers_saved_public_mode_and_sent_replies(tmp_path, monkeypatch):
+    import cog_manager
+    import utility_controller
+    from cogs import saved as saved_cog
+
+    cfg_path = tmp_path / "config.txt"
+    cfg_path.write_text(
+        "token=tok.afk.1\nlistener_id=self\naccess_mode=private\nprefix=.\nafk_enabled=true\nafk_msg=im busy\nafk_msg1=im busy\nautoreply_enabled=true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: False)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+    monkeypatch.setattr(saved_cog, "DB_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(saved_cog, "DB_PATH", str(tmp_path / "data" / "saved_messages.db"))
+    monkeypatch.setattr(utility_controller, "AFK_COOLDOWNS", {}, raising=False)
+
+    # 1. Private vs Public authorization
+    assert utils.is_authorized("100", "tok.afk.1", self_id="100") is True
+    assert utils.is_authorized("999", "tok.afk.1", self_id="100") is False
+    utils.write_config({"access_mode": "public"})
+    assert utils.is_authorized("999", "tok.afk.1", self_id="100", is_bot=False) is True
+    assert utils.is_authorized("999", "tok.afk.1", self_id="100", is_bot=True) is False
+    utils.write_config({"access_mode": "private"})
+
+    # 2. AFK works in DMs AND in Guild @mention/reply while user is online, replying ONLY to that message
+    replies = []
+    monkeypatch.setattr(
+        utility_controller,
+        "send_text_to_discord",
+        lambda tok, cid, msg, bot=None, reply_to_message_id=None, guild_id=None, mention_replied_user=True: (
+            replies.append({"cid": cid, "msg": msg, "reply_to": reply_to_message_id, "guild_id": guild_id}),
+            True,
+        )[1],
+    )
+    import commands
+    monkeypatch.setattr(commands, "send_text_to_discord", utility_controller.send_text_to_discord, raising=False)
+
+    class _FakeBot:
+        class _Gateway:
+            class _Session:
+                user = {"id": "100", "username": "owner"}
+            session = _Session()
+        gateway = _Gateway()
+
+        def sendMessage(self, cid, msg, **kwargs):
+            replies.append({"cid": cid, "msg": msg, "reply_to": None, "guild_id": None})
+            return SimpleNamespace(status_code=200, text="{}")
+
+    bot = _FakeBot()
+
+    class _Ev:
+        def __init__(self, d):
+            self.raw = {"t": "MESSAGE_CREATE", "d": d}
+
+            class _F:
+                message = True
+                message_deleted = False
+
+            class _P:
+                def auto(_s):
+                    return d
+
+            self.event = _F()
+            self.parsed = _P()
+
+    # DM from friend -> inline AFK reply
+    utility_controller.on_message(
+        _Ev({"id": "501", "channel_id": "dm1", "content": "yo", "author": {"id": "202", "username": "friend"}}),
+        bot,
+        "tok.afk.1",
+    )
+    assert any(r["reply_to"] == "501" and "im busy" in r["msg"] for r in replies)
+
+    # Guild mention -> inline AFK reply
+    utility_controller.on_message(
+        _Ev({"id": "502", "channel_id": "ch1", "guild_id": "g1", "content": "hey <@100>", "mentions": [{"id": "100"}], "author": {"id": "303", "username": "pal"}}),
+        bot,
+        "tok.afk.1",
+    )
+    assert any(r["reply_to"] == "502" and "im busy" in r["msg"] for r in replies)
+
+    # Guild chatter NOT mentioning owner -> NO AFK reply
+    before_chatter = len(replies)
+    utility_controller.on_message(
+        _Ev({"id": "503", "channel_id": "ch1", "guild_id": "g1", "content": "just talking", "mentions": [], "author": {"id": "404", "username": "other"}}),
+        bot,
+        "tok.afk.1",
+    )
+    assert len(replies) == before_chatter
+
+    # 3. Trigger via custom_phrases replies inline to triggering user & populates Sent Replies
+    utils.write_config({"custom_phrases": json.dumps([{"phrase": "need help", "reply": "Ask support in #help"}])})
+    utility_controller.on_message(
+        _Ev({"id": "504", "channel_id": "ch1", "guild_id": "g1", "content": "i need help pls", "mentions": [], "author": {"id": "505", "username": "asker"}}),
+        bot,
+        "tok.afk.1",
+    )
+    assert any(r["reply_to"] == "504" and r["msg"] == "Ask support in #help" for r in replies)
+    sent_list = web_server.get_sent_replies()
+    assert any(x["kind"] == "TRIGGER" and x["trigger"] == "need help" for x in sent_list)
+    assert any(x["kind"] == "AFK" for x in sent_list)
+
+    # 4. .afk <msg> enables AFK directly and .save <text> saves without reply
+    cm = cog_manager.get_cog_manager()
+    cm.bootstrap()
+    utility_controller.on_message(
+        _Ev({"id": "505", "channel_id": "ch1", "guild_id": "g1", "content": ".afk sleeping rn", "author": {"id": "100", "username": "owner"}}),
+        bot,
+        "tok.afk.1",
+    )
+    assert utils.read_config().get("afk_msg") == "sleeping rn"
+
+    utility_controller.on_message(
+        _Ev({"id": "506", "channel_id": "ch1", "guild_id": "g1", "content": ".save important note", "author": {"id": "100", "username": "owner"}}),
+        bot,
+        "tok.afk.1",
+    )
+    conn = saved_cog._get_conn()
+    rows = conn.execute("SELECT * FROM saved_messages").fetchall()
+    conn.close()
+    assert len(rows) == 1
+    assert "important note" in (rows[0]["content"] or rows[0]["note"] or "")
+
+
+def test_commands_emit_ascii_text_animations_without_images_or_emojis(tmp_path, monkeypatch):
+    import cog_manager
+    import commands
+    import utility_controller
+
+    cfg_path = tmp_path / "config.txt"
+    cfg_path.write_text("token=tok.ascii.1\nlistener_id=self\nprefix=.\n", encoding="utf-8")
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: False)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+
+    cm = cog_manager.get_cog_manager()
+    cm.bootstrap()
+
+    img_calls = []
+    txt_calls = []
+    monkeypatch.setattr(utils, "send_image_to_discord", lambda *a, **k: (img_calls.append(a), True)[1])
+    monkeypatch.setattr(commands, "send_image_to_discord", utils.send_image_to_discord, raising=False)
+    monkeypatch.setattr(utils, "send_text_to_discord", lambda tok, cid, msg, **k: (txt_calls.append(str(msg)), True)[1])
+    monkeypatch.setattr(commands, "send_text_to_discord", utils.send_text_to_discord, raising=False)
+
+    class _Bot:
+        class _Gateway:
+            class _Session:
+                user = {"id": "100", "username": "owner"}
+            session = _Session()
+        gateway = _Gateway()
+
+        def sendMessage(self, cid, msg, **kwargs):
+            txt_calls.append(str(msg))
+            return SimpleNamespace(status_code=200, text="{}")
+
+    for cmd_str in (".help", ".help core", ".ping", ".status", ".afk status", ".autoreply list", ".donate", ".cog list", ".saved list"):
+        commands.execute(cmd_str, ".", {"prefix": "."}, "tok.ascii.1", "888", "100", "owner", _Bot(), lambda *a: None)
+
+    assert len(img_calls) == 0, "Commands must send ASCII text, not PNG card images"
+    assert len(txt_calls) >= 9
+    for msg in txt_calls:
+        # Verify zero emoji characters (blocks pictographs/dingbats/symbols outside basic ASCII + punctuation)
+        bad_chars = [ch for ch in msg if ord(ch) > 127 and ch not in "—–…"]
+        assert not bad_chars, f"Found non-ASCII/emoji characters {bad_chars!r} in output:\n{msg}"
+
+
+def test_review_findings_regressions(tmp_path, monkeypatch):
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+
+    import cog_manager
+    import commands
+    import utility_controller
+    from cogs import extract as extract_cog
+    from commands import media_engine, music_command, utility_commands, voice_engine
+
+    cfg_path = tmp_path / "config.txt"
+    cfg_path.write_text(
+        "token=tok.rev.1\nlistener_id=*\naccess_mode=private\nprefix=.\n"
+        "afk_enabled=true\nafk_msg=busy\nautoreply_enabled=true\nsnipe_enabled=true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(web_server, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: False)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+    monkeypatch.setattr(utility_commands, "AUTOREPLY_FILE", str(tmp_path / "autoreply.json"))
+    monkeypatch.setattr(utility_commands, "AUTOREPLY_DATA", {"enabled": True, "triggers": {}})
+
+    # 1. access_mode=private must override listener_id=*
+    assert utils.is_authorized("999", "tok.rev.1", self_id="100") is False
+    assert utils.is_authorized("100", "tok.rev.1", self_id="100") is True
+
+    # 2. update_node_state parses string "false" accurately (e.g. .afk off, .trigger off, .snipe off)
+    utility_controller.update_node_state("tok.rev.1", {"afk_enabled": "false", "autoreply_enabled": "false", "snipe_enabled": "false"})
+    cfg = utils.read_config()
+    assert cfg["afk_enabled"] == "false"
+    assert cfg["autoreply_enabled"] == "false"
+    assert cfg["snipe_enabled"] == "false"
+
+    # 3. Public mode restricts sensitive commands (.saved, .save, .trigger, .dark, .stop, .mq, .vq, .snipe off, .add sticker)
+    utils.write_config({"access_mode": "public", "listener_id": "self"})
+    cm = cog_manager.get_cog_manager()
+    cm.bootstrap()
+
+    class _FakeBot:
+        class _Gateway:
+            class _Session:
+                user = {"id": "100", "username": "owner"}
+            session = _Session()
+        gateway = _Gateway()
+
+        def sendMessage(self, cid, msg, **kwargs):
+            return SimpleNamespace(status_code=200, text="{}")
+
+    bot = _FakeBot()
+    for sensitive_cmd in (
+        ".saved",
+        ".save note",
+        ".trigger list",
+        ".autoreply list",
+        ".dark",
+        ".stop",
+        ".mq show",
+        ".vq show",
+        ".snipe off",
+        ".add sticker",
+    ):
+        res = commands.dispatch_command(
+            sensitive_cmd.lstrip(".").split()[0],
+            sensitive_cmd.lstrip(".").split(),
+            sensitive_cmd,
+            ".",
+            {"prefix": "."},
+            "tok.rev.1",
+            "888",
+            "999",
+            "stranger",
+            bot,
+            utility_controller.update_node_state,
+            guild_id="777",
+        )
+        assert res is not None and "OWNER ONLY" in (res[1] or ""), f"{sensitive_cmd} should be blocked for non-owner in public mode"
+
+    # 4. Arbitrary local path outside DOWNLOAD_DIRS cannot be probed/exfiltrated by .vmsg or play_in_vc
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("TOP_SECRET_DATA", encoding="utf-8")
+    probed = []
+    monkeypatch.setattr(voice_engine, "build_ogg_voice_message", lambda src, *a, **k: (probed.append(src), {"ok": False, "error": "nope"})[1])
+    monkeypatch.setattr(media_engine, "download_media", lambda *a, **k: {"ok": False, "error": "blocked"})
+    v_res = voice_engine.send_voice_message_from_source("tok.rev.1", "888", str(secret_file))
+    assert str(secret_file) not in probed and v_res["ok"] is False
+
+    # 5. Web trigger delete syncs cleanly with .trigger / get_merged_triggers (not resurrected by autoreply.json)
+    utility_commands.handle_autoreply(bot, "tok.rev.1", "888", ["trigger", "add", "bye", "=", "later!"], {"prefix": "."}, utility_controller.update_node_state)
+    assert "bye" in utility_commands.get_merged_triggers(utils.read_config())
+    # Delete via Web /api/afk (empty custom_phrases)
+    monkeypatch.setattr(
+        extract_cog,
+        "extract_videos_from_url",
+        lambda url: {
+            "ok": True,
+            "url": url,
+            "title": "Sample Video Page",
+            "source": "Example",
+            "duration_str": "0:15",
+            "method": "yt-dlp",
+            "items": [{"url": "https://cdn.example.com/video.mp4", "kind": "MP4", "quality": "720p"}],
+            "error": "",
+        },
+    )
+    httpd = web_server._StormThreadingHTTPServer(("127.0.0.1", 0), web_server.CustomHTTPRequestHandler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        # 5a. Web /api/afk clearing custom_phrases clears merged triggers too
+        req_afk = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/afk",
+            data=json.dumps({"custom_phrases": []}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_afk, timeout=5) as r:
+            assert r.status == 200
+        assert "bye" not in utility_commands.get_merged_triggers(utils.read_config())
+
+        # 5b. POST /api/media/extract with URL uses extract_videos_from_url's `items`
+        req_ex = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/media/extract",
+            data=json.dumps({"target": "https://example.com/watch?v=1"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ex, timeout=5) as r:
+            d = json.loads(r.read().decode("utf-8"))
+            assert d["ok"] is True
+            assert len(d["items"]) == 1
+            assert d["items"][0]["url"] == "https://cdn.example.com/video.mp4"
+
+        # 5c. Malformed audio_b64 returns 400 not 500
+        req_bad = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/media/voice",
+            data=json.dumps({"channel_id": "123456", "audio_b64": "%%%NOT_BASE64%%%"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_bad, timeout=5)
+            assert False, "Expected HTTP 400 for malformed audio_b64"
+        except urllib.error.HTTPError as he:
+            assert he.code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 6. VoiceManager: status_snapshot includes playing, VOICE_STATE_UPDATE channel_id=None doesn't satisfy join,
+    #    .mplay avoids double extract_audio_info calls, and scsearch1 maps to SoundCloud
+    sess = voice_engine.DiscordVoiceSession(voice_engine.VOICE_MANAGER, "tok.rev.1", "555", "777", "100", "s1", "vt", "ep")
+    snap = sess.status_snapshot()
+    assert "playing" in snap and snap["playing"] is False
+
+    # Colon in song title still gets SoundCloud fallback & detect_source_name handles scsearch1
+    assert media_engine.detect_source_name("scsearch1") == "SoundCloud"
+    seen_targets = []
+    monkeypatch.setattr(
+        music_command,
+        "extract_audio_info",
+        lambda q, quality="high": (seen_targets.append(q), {"id": "1", "title": "Re:Zero Opening", "uploader": "Artist", "duration": 60, "duration_str": "1:00", "views": 10, "views_str": "10", "url": "https://sc.example/1", "audio_url": "https://sc.example/1.mp3", "quality": quality, "quality_label": "High", "bitrate": "192k", "acodec": "mp3", "ext": "mp3"})[1],
+    )
+    monkeypatch.setattr(voice_engine.VOICE_MANAGER, "find_user_voice_channel", lambda *a, **k: ("555", "777"))
+    play_calls = []
+    monkeypatch.setattr(
+        voice_engine.VOICE_MANAGER,
+        "play_in_vc",
+        lambda *a, **kw: (play_calls.append(kw), {"ok": True, "channel_id": "777", "dave_version": 1, "mode": "aead"})[1],
+    )
+    music_command.handle_music_play(bot, "tok.rev.1", "888", ["mplay", "Re:Zero", "opening"], {"prefix": "."}, author_id="100", guild_id="555")
+    assert len(seen_targets) == 1
+    assert play_calls and play_calls[0].get("track_info") is not None
+
+    # 7. Empty bot_id must not auto-reply to own DM messages, and pending join requires non-null channel_id
+    dm_replies = []
+    monkeypatch.setattr(utility_controller, "send_text_to_discord", lambda *a, **kw: (dm_replies.append(a), True)[1])
+    monkeypatch.setattr(utility_controller, "safe_session_user", lambda gw: {})
+    monkeypatch.setattr(utility_controller, "get_self_id", lambda tok: "")
+    utils.write_config({"afk_enabled": "true", "afk_msg": "away"})
+
+    class _NoIdBot:
+        class _Gateway:
+            class _Session:
+                user = {}
+            session = _Session()
+        gateway = _Gateway()
+
+    class _EvMsg:
+        def __init__(self, d):
+            self.raw = {"t": "MESSAGE_CREATE", "d": d}
+            class _F: message = True; message_deleted = False
+            class _P:
+                def auto(_s): return d
+            self.event = _F(); self.parsed = _P()
+
+    utility_controller.on_message(
+        _EvMsg({"id": "701", "channel_id": "dm1", "content": "hi", "author": {"id": "100", "username": "owner"}}),
+        _NoIdBot(),
+        "tok.rev.1",
+    )
+    assert len(dm_replies) == 0
+
+    # Pending VC join ignores stale VOICE_STATE_UPDATE disconnect (channel_id=None)
+    mgr = voice_engine.VoiceManager()
+    mgr.register_gateway("tok.rev.1", bot, user_id="100")
+    tid_k = voice_engine._tok_id("tok.rev.1")
+    waiter = {"event": threading.Event(), "session_id": "", "voice_token": "vt", "endpoint": "ep"}
+    mgr._pending_joins[(tid_k, "555")] = waiter
+    mgr.ingest_gateway_event("tok.rev.1", {"t": "VOICE_STATE_UPDATE", "d": {"guild_id": "555", "user_id": "100", "channel_id": None, "session_id": "s_old"}})
+    assert not waiter["event"].is_set()
+    mgr.ingest_gateway_event("tok.rev.1", {"t": "VOICE_STATE_UPDATE", "d": {"guild_id": "555", "user_id": "100", "channel_id": "777", "session_id": "s_live"}})
+    assert waiter["event"].is_set() and waiter["session_id"] == "s_live"
+
+    # Stopped VoiceSession is pruned by VoiceManager.status()
+    sess.stop_event.set()
+    mgr._sessions[(tid_k, "555")] = sess
+    assert mgr.status("tok.rev.1") == []
+
+    # 8. ascii_ui: patching utils.send_text_to_discord alone must still be honored by send_ascii_animated,
+    #    and render_ascii_response with huge footer truncates on whole-line boundaries without breaking code fence or URL
+    from commands import ascii_ui
+    orig_cmd_send = commands.send_text_to_discord
+    monkeypatch.setattr(commands, "send_text_to_discord", orig_cmd_send)
+    only_utils_calls = []
+    monkeypatch.setattr(utils, "send_text_to_discord", lambda tok, cid, msg, **kw: (only_utils_calls.append(str(msg)), True)[1])
+    ascii_ui.send_ascii_animated("real.user.tok", "888", "ping", "PING", ["Latency OK"], extra_text="https://example.com/ok")
+    assert len(only_utils_calls) == 1 and "```" in only_utils_calls[0]
+
+    huge_footer = "\n".join(f"- Stream {i}: https://cdn.example.com/very/long/path/segment/{i}/" + ("x" * 240) for i in range(10))
+    rendered = ascii_ui.render_ascii_response("LONG RESULT", ["Line A", "Line B", "Line C", "Line D"], extra_text=huge_footer)
+    assert len(rendered) <= 1940
+    assert rendered.count("```") == 2, f"Broken code fence in:\n{rendered}"
+    for url_line in rendered.split("```")[-1].strip().splitlines():
+        assert len(url_line) > 250, f"Truncated URL mid-line: {url_line}"
+
+    # 9. NUL byte in target path must cleanly return ok=False without crashing os.path.isfile
+    assert voice_engine.send_voice_message_from_source("tok.rev.1", "888", "bad\x00path.mp3")["ok"] is False
+
+
+
+
+
+
 
 
 

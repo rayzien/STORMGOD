@@ -1,8 +1,7 @@
 import os
 import time
 from dotenv import load_dotenv
-from utils import is_authorized, normalize_token, read_config, safe_session_user, send_image_to_discord, send_text_to_discord, write_config
-from image_renderer import generate_glass_card
+from utils import get_self_id, is_authorized, normalize_token, read_config, safe_session_user, send_text_to_discord, write_config
 
 load_dotenv()
 
@@ -33,15 +32,22 @@ def get_node_state(token=None):
         "token": config.get("token", ""),
     }
 
+def _parse_bool_str(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return "true" if str(v).strip().lower() in ("true", "1", "yes", "on", "enabled") else "false"
+
+
 def update_node_state(token, data):
     key_map = {
-        "farm_enabled": lambda v: "true" if v else "false",
-        "music_enabled": lambda v: "true" if v else "false",
-        "video_enabled": lambda v: "true" if v else "false",
-        "snipe_enabled": lambda v: "true" if v else "false",
-        "autoreply_enabled": lambda v: "true" if v else "false",
-        "vcmusic_enabled": lambda v: "true" if v else "false",
-        "afk_enabled": lambda v: "true" if v else "false",
+        "farm_enabled": _parse_bool_str,
+        "music_enabled": _parse_bool_str,
+        "video_enabled": _parse_bool_str,
+        "snipe_enabled": _parse_bool_str,
+        "autoreply_enabled": _parse_bool_str,
+        "vcmusic_enabled": _parse_bool_str,
+        "afk_enabled": _parse_bool_str,
+        "access_mode": lambda v: "public" if str(v).strip().lower() == "public" else "private",
         "prefix": str,
         "target_channel": str,
         "listener_id": str,
@@ -52,11 +58,27 @@ def update_node_state(token, data):
     write_config(updates)
 
 
+import json as _json
 import commands
 from cog_manager import get_cog_manager
-from commands.utility_commands import record_deleted_message, AUTOREPLY_DATA
+from commands.utility_commands import record_deleted_message, AUTOREPLY_DATA, get_merged_triggers
 
-RECENT_MESSAGES_CACHE = {} # message_id -> {author_name, author_id, channel_id, content}
+RECENT_MESSAGES_CACHE = {}  # message_id -> {author_name, author_id, channel_id, content, message_id}
+CHANNEL_RECENT_MESSAGES = {}  # channel_id -> list[dict]
+AFK_COOLDOWNS = {}
+TRIGGER_COOLDOWNS = {}
+
+
+def get_recent_channel_message(channel_id, exclude_msg_id=None, prefix="."):
+    """Returns the most recent non-command cached message in a channel for fallback .save."""
+    items = CHANNEL_RECENT_MESSAGES.get(str(channel_id or "")) or []
+    for item in reversed(items):
+        if exclude_msg_id and str(item.get("id")) == str(exclude_msg_id):
+            continue
+        if prefix and str(item.get("content") or "").startswith(prefix):
+            continue
+        return item
+    return None
 
 def _extract_gateway_msg(resp):
     """Safely extracts Discord event dict even when discum's Types.msgTypes lacks newer message types."""
@@ -99,6 +121,38 @@ def on_message_delete(resp, bot, token):
         except Exception:
             pass
 
+def _resolve_afk_message(config, token):
+    token = normalize_token(token or "")
+    token1 = normalize_token(config.get("token", ""))
+    token2 = normalize_token(config.get("token2", ""))
+    msg_val = ""
+    if token and token == token1:
+        msg_val = config.get("afk_msg1") or config.get("afk_msg") or ""
+    elif token and token == token2:
+        msg_val = config.get("afk_msg2") or config.get("afk_msg") or ""
+    else:
+        msg_val = config.get("afk_msg") or config.get("afk_msg1") or ""
+    return str(msg_val or "").strip() or "I am currently AFK / away from keyboard."
+
+
+def _is_targeted_for_afk(msg, guild_id, bot_id, content):
+    if not guild_id:
+        return True  # Always reply to DMs when AFK is enabled (even when Online)
+    if not bot_id:
+        return False
+    for m in (msg.get("mentions") or []):
+        if isinstance(m, dict) and str(m.get("id") or "") == bot_id:
+            return True
+    if f"<@{bot_id}>" in content or f"<@!{bot_id}>" in content:
+        return True
+    ref_msg = msg.get("referenced_message")
+    if isinstance(ref_msg, dict):
+        ref_author = ref_msg.get("author") or {}
+        if str(ref_author.get("id") or "") == bot_id:
+            return True
+    return False
+
+
 def on_message(resp, bot, token):
     if resp.event.message:
         msg = _extract_gateway_msg(resp)
@@ -107,87 +161,115 @@ def on_message(resp, bot, token):
         token = normalize_token(token or "")
         author = msg.get("author") or {}
         author_id = str(author.get("id") or "")
-        author_name = author.get("username", "Unknown")
-        channel_id = msg.get("channel_id")
-        guild_id = msg.get("guild_id")
-        content = str(msg.get("content") or "").strip()
-        msg_id = msg.get("id")
+        author_name = author.get("global_name") or author.get("username") or "Unknown"
+        is_bot = bool(author.get("bot")) or bool(msg.get("webhook_id"))
+        channel_id = str(msg.get("channel_id") or "")
+        guild_id = str(msg.get("guild_id") or "") or None
+        raw_content = str(msg.get("content") or "")
+        content = raw_content.strip()
+        msg_id = str(msg.get("id") or "") or None
         bot_user = safe_session_user(getattr(bot, "gateway", None))
-        bot_id = str(bot_user.get("id") or "")
+        bot_id = str(bot_user.get("id") or "") or (get_self_id(token) if token else "")
 
-        if msg_id and content:
+        if msg_id and (content or msg.get("attachments") or msg.get("embeds")):
             RECENT_MESSAGES_CACHE[msg_id] = {
+                "id": msg_id,
                 "author_name": author_name,
                 "author_id": author_id,
                 "channel_id": channel_id,
-                "content": content
+                "guild_id": guild_id or "",
+                "content": content,
+                "author": author,
+                "attachments": msg.get("attachments") or [],
+                "embeds": msg.get("embeds") or [],
+                "timestamp": msg.get("timestamp") or "",
             }
             if len(RECENT_MESSAGES_CACHE) > 500:
                 RECENT_MESSAGES_CACHE.pop(next(iter(RECENT_MESSAGES_CACHE)))
-        
+            if channel_id:
+                clist = CHANNEL_RECENT_MESSAGES.setdefault(channel_id, [])
+                clist.append(RECENT_MESSAGES_CACHE[msg_id])
+                if len(clist) > 25:
+                    del clist[:-25]
+
         config = read_config()
-        if config.get("afk_enabled", "false") == "true" and not guild_id:
-            try:
-                if bot_id and author_id != bot_id:
-                    token1 = normalize_token(config.get("token", ""))
-                    token2 = normalize_token(config.get("token2", ""))
-                    afk_msg = ""
-                    if token == token1: afk_msg = config.get("afk_msg1") or config.get("afk_msg", "")
-                    elif token == token2: afk_msg = config.get("afk_msg2") or config.get("afk_msg", "")
-                    else: afk_msg = config.get("afk_msg", "")
-                    
-                    if afk_msg:
-                        global AFK_COOLDOWNS
-                        if 'AFK_COOLDOWNS' not in globals():
-                            AFK_COOLDOWNS = {}
-                        last_afk = AFK_COOLDOWNS.get(author_id, 0)
-                        if time.time() - last_afk > 300:
-                            send_text_to_discord(token, channel_id, afk_msg, bot=bot)
-                            AFK_COOLDOWNS[author_id] = time.time()
-                            from web_server import add_log
-                            add_log(f"[{bot_id[:5]}...] AFK auto-responded to DM from {author_name}")
-            except Exception: pass
-        
         state = get_node_state(token)
         prefix = state.get("prefix", ".") or "."
+        is_command = bool(content.startswith(prefix))
 
-        if not content.startswith(prefix):
+        if not is_command:
             # Notify plug-and-play cog hooks on regular messages
             get_cog_manager().emit_hook("on_message", msg, bot, token)
-            # Check AutoReply Triggers + Supabase-synced custom_phrases
-            try:
-                if not bot_id or author_id != bot_id:
-                    content_lower = content.lower()
-                    replied = False
-                    # 1. Supabase-backed custom phrases from config
-                    raw_phrases = config.get("custom_phrases", "")
-                    if raw_phrases:
-                        import json as _json
-                        plist = _json.loads(raw_phrases)
-                        if isinstance(plist, list):
-                            for item in plist:
-                                trig = str(item.get("phrase") or "").strip().lower()
-                                reply_text = str(item.get("reply") or "").strip()
-                                if trig and reply_text and trig in content_lower:
-                                    send_text_to_discord(token, channel_id, reply_text, bot=bot)
-                                    from web_server import add_log
-                                    add_log(f"Custom phrase triggered for '{trig}' in channel {channel_id}")
-                                    replied = True
-                                    break
-                    # 2. Legacy in-memory AutoReply triggers
-                    if not replied and AUTOREPLY_DATA.get("enabled", True):
-                        triggers = AUTOREPLY_DATA.get("triggers", {})
+
+            # Never auto-reply to bots, webhooks, or our own messages (require resolved bot_id)
+            if not is_bot and author_id and bot_id and author_id != bot_id:
+                now = time.time()
+                # 1. AFK Auto-Responder (active even while Discord presence is Online; replies inline ONLY to sender)
+                if str(config.get("afk_enabled", "false")).strip().lower() == "true" and _is_targeted_for_afk(msg, guild_id, bot_id, content):
+                    try:
+                        afk_key = (channel_id, author_id)
+                        last_afk = AFK_COOLDOWNS.get(afk_key, 0.0)
+                        if now - last_afk >= 45.0:
+                            afk_msg = _resolve_afk_message(config, token)
+                            reply_payload = f"[AFK] {afk_msg}"
+                            ok = send_text_to_discord(
+                                token,
+                                channel_id,
+                                reply_payload,
+                                bot=bot,
+                                reply_to_message_id=msg_id,
+                                guild_id=guild_id,
+                                mention_replied_user=True,
+                            )
+                            if ok:
+                                AFK_COOLDOWNS[afk_key] = now
+                                try:
+                                    from web_server import add_log, record_sent_reply
+                                    scope_lbl = "DM" if not guild_id else "mention/reply"
+                                    record_sent_reply("AFK", author_name, author_id, channel_id, guild_id or "", scope_lbl, content, reply_payload, status="SENT")
+                                    add_log(f"AFK replied to {author_name} ({scope_lbl})", record_feed=False)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+
+                # 2. Trigger / Custom Phrase Auto-Responder (replies inline ONLY to the triggering user)
+                ar_cfg_raw = config.get("autoreply_enabled")
+                ar_cfg_on = (str(ar_cfg_raw).strip().lower() != "false") if ar_cfg_raw is not None else AUTOREPLY_DATA.get("enabled", True)
+                if ar_cfg_on and content:
+                    try:
+                        content_lower = content.lower()
+                        triggers = get_merged_triggers(config)
                         for trig, reply_text in triggers.items():
+                            if not trig or not reply_text:
+                                continue
                             if trig in content_lower:
-                                send_text_to_discord(token, channel_id, reply_text, bot=bot)
-                                from web_server import add_log
-                                add_log(f"AutoReply triggered for '{trig}' in channel {channel_id}")
+                                t_key = (channel_id, author_id, trig)
+                                if now - TRIGGER_COOLDOWNS.get(t_key, 0.0) < 5.0:
+                                    break
+                                ok = send_text_to_discord(
+                                    token,
+                                    channel_id,
+                                    reply_text,
+                                    bot=bot,
+                                    reply_to_message_id=msg_id,
+                                    guild_id=guild_id,
+                                    mention_replied_user=True,
+                                )
+                                if ok:
+                                    TRIGGER_COOLDOWNS[t_key] = now
+                                    try:
+                                        from web_server import add_log, record_sent_reply
+                                        record_sent_reply("TRIGGER", author_name, author_id, channel_id, guild_id or "", trig, content, reply_text, status="SENT")
+                                        add_log(f"Trigger '{trig}' replied to {author_name}", record_feed=False)
+                                    except Exception:
+                                        pass
                                 break
-            except Exception:
-                pass
+                    except Exception:
+                        pass
             return
 
-        if not is_authorized(author_id, token, self_id=bot_id):
+        if not is_authorized(author_id, token, self_id=bot_id, is_bot=is_bot):
             return
 
         from web_server import add_log, record_command_event

@@ -131,97 +131,100 @@ def perform_yt_music_search(query, max_results=10):
 
 def extract_audio_info(url_or_query, quality="high"):
     """
-    Extracts deep track metadata and direct audio format URLs using yt-dlp.
+    Extracts deep track metadata and direct audio format URLs using yt-dlp,
+    respecting source prefixes (sc:, yt:, etc.) with SoundCloud fallback on plain text queries.
     """
+    from .media_engine import _build_ydl_base_opts, _has_explicit_search_prefix, is_url, resolve_search_target
+
     qual_config = QUALITY_SETTINGS.get(quality.lower(), QUALITY_SETTINGS["high"])
     fmt = qual_config["format"]
+    raw_query = (url_or_query or "").strip()
+    if not raw_query:
+        return None
 
-    search_target = url_or_query.strip()
-    if not (search_target.startswith("http://") or search_target.startswith("https://")):
-        search_target = f"ytsearch1:{search_target}"
+    search_target, clean_query, _ = resolve_search_target(raw_query, max_results=1)
+    has_explicit_prefix = _has_explicit_search_prefix(raw_query)
+    candidates = [search_target]
+    if not is_url(raw_query) and not has_explicit_prefix and clean_query:
+        candidates.append(f"scsearch1:{clean_query}")
+
+    def _pack_info(info):
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
+        if not info or not isinstance(info, dict):
+            return None
+        audio_url = info.get("url") or ""
+        if not audio_url and isinstance(info.get("formats"), list):
+            for fobj in reversed(info["formats"]):
+                if fobj.get("url") and fobj.get("acodec") not in (None, "none"):
+                    audio_url = fobj["url"]
+                    break
+        title = info.get("title", "Unknown Track")
+        uploader = info.get("uploader") or info.get("channel") or "Unknown"
+        duration = info.get("duration")
+        views = info.get("view_count")
+        webpage = info.get("webpage_url") or (
+            f"https://www.youtube.com/watch?v={info.get('id', '')}" if info.get("id") else ""
+        )
+        abr = info.get("abr") or qual_config["bitrate"]
+        acodec = info.get("acodec") or "aac/opus"
+        ext = info.get("ext") or "m4a"
+        return {
+            "id": info.get("id", ""),
+            "title": title,
+            "uploader": uploader,
+            "duration": duration,
+            "duration_str": format_duration(duration),
+            "views": views,
+            "views_str": format_views(views),
+            "url": webpage,
+            "audio_url": audio_url,
+            "quality": quality,
+            "quality_label": qual_config["label"],
+            "bitrate": f"{abr}kbps" if isinstance(abr, (int, float)) else str(abr),
+            "acodec": acodec,
+            "ext": ext,
+        }
 
     try:
         import yt_dlp
-        ydl_opts = {
-            'format': fmt,
-            'quiet': True,
-            'skip_download': True,
-            'no_warnings': True,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(search_target, download=False)
-            if info:
-                if 'entries' in info and info['entries']:
-                    info = info['entries'][0]
-                
-                audio_url = info.get('url', '')
-                title = info.get('title', 'Unknown Track')
-                uploader = info.get('uploader') or info.get('channel') or 'Unknown'
-                duration = info.get('duration')
-                views = info.get('view_count')
-                webpage = info.get('webpage_url') or f"https://www.youtube.com/watch?v={info.get('id', '')}"
-                abr = info.get('abr') or qual_config['bitrate']
-                acodec = info.get('acodec') or 'aac/opus'
-                ext = info.get('ext') or 'm4a'
-                
-                return {
-                    'id': info.get('id', ''),
-                    'title': title,
-                    'uploader': uploader,
-                    'duration': duration,
-                    'duration_str': format_duration(duration),
-                    'views': views,
-                    'views_str': format_views(views),
-                    'url': webpage,
-                    'audio_url': audio_url,
-                    'quality': quality,
-                    'quality_label': qual_config['label'],
-                    'bitrate': f"{abr}kbps" if isinstance(abr, (int, float)) else str(abr),
-                    'acodec': acodec,
-                    'ext': ext
-                }
-    except Exception as e:
-        print(f"[MUSIC ENGINE] extract_audio_info module error: {e}")
+        has_ytdlp_mod = True
+    except ImportError:
+        has_ytdlp_mod = False
 
-    # Fallback via subprocess CLI
-    try:
-        cmd = [
-            "yt-dlp",
-            "-j",
-            "-f", fmt,
-            search_target
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if proc.returncode == 0 and proc.stdout:
-            info = json.loads(proc.stdout)
-            audio_url = info.get('url', '')
-            title = info.get('title', 'Unknown Track')
-            uploader = info.get('uploader') or info.get('channel') or 'Unknown'
-            duration = info.get('duration')
-            views = info.get('view_count')
-            webpage = info.get('webpage_url') or f"https://www.youtube.com/watch?v={info.get('id', '')}"
-            abr = info.get('abr') or qual_config['bitrate']
-            acodec = info.get('acodec') or 'aac/opus'
-            ext = info.get('ext') or 'm4a'
+    if has_ytdlp_mod:
+        for target_spec in candidates:
+            try:
+                ydl_opts = _build_ydl_base_opts(target_spec)
+                ydl_opts.update({"format": fmt, "skip_download": True})
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(target_spec, download=False)
+                    packed = _pack_info(info) if info else None
+                    if packed and (packed["audio_url"] or packed["url"]):
+                        return packed
+            except Exception as e:
+                print(f"[MUSIC ENGINE] extract_audio_info module fallback ({target_spec}): {e}")
 
-            return {
-                'id': info.get('id', ''),
-                'title': title,
-                'uploader': uploader,
-                'duration': duration,
-                'duration_str': format_duration(duration),
-                'views': views,
-                'views_str': format_views(views),
-                'url': webpage,
-                'audio_url': audio_url,
-                'quality': quality,
-                'quality_label': qual_config['label'],
-                'bitrate': f"{abr}kbps" if isinstance(abr, (int, float)) else str(abr),
-                'acodec': acodec,
-                'ext': ext
-            }
-    except Exception as e:
-        print(f"[MUSIC ENGINE] extract_audio_info subprocess error: {e}")
+    # Fallback via subprocess CLI when Python module is absent or unsuccessful
+    for target_spec in candidates:
+        try:
+            cmd = [
+                "yt-dlp",
+                "--no-warnings",
+                "--no-playlist",
+                "--extractor-args", "youtube:player_client=android_vr,android,web,tv",
+                "-j",
+                "-f", fmt,
+                target_spec,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            if proc.returncode == 0 and proc.stdout:
+                info = json.loads(proc.stdout.splitlines()[0])
+                packed = _pack_info(info) if info else None
+                if packed and (packed["audio_url"] or packed["url"]):
+                    return packed
+        except Exception as e:
+            print(f"[MUSIC ENGINE] extract_audio_info subprocess error ({target_spec}): {e}")
 
     return None
 
@@ -429,7 +432,7 @@ def handle_music_select(bot, token, channel_id, args, state, author_id):
         ack_text += f"\n⚠️ {note}"
     return ack_lines, ack_title, ack_text
 
-def handle_music_play(bot, token, channel_id, args, state, author_id):
+def handle_music_play(bot, token, channel_id, args, state, author_id, guild_id=None):
     """
     Text Command: .mplay <query or URL> / .play <query or URL>
     Fetches track info via yt-dlp, applies quality setting, and adds to queue.
@@ -510,7 +513,24 @@ def handle_music_play(bot, token, channel_id, args, state, author_id):
     if not is_now_playing:
         text_lines.append(f"\n📌 Queue Position: **#{pos}** | Use `{prefix}mqueue` to view the playlist.")
     else:
-        text_lines.append(f"\n▶️ Playing live track. Type `{prefix}mstop` to stop or `{prefix}mqueue` for queue.")
+        text_lines.append(f"\n▶️ Track ready. Type `{prefix}mstop` to stop or `{prefix}mqueue` for queue.")
+
+    try:
+        from .voice_engine import VOICE_MANAGER
+        active_sessions = VOICE_MANAGER.status(token)
+        same_guild_active = any(
+            s.get("connected") and (not guild_id or str(s.get("guild_id")) == str(guild_id))
+            for s in active_sessions
+        )
+        in_vc = VOICE_MANAGER.find_user_voice_channel(token, user_id=author_id, guild_id=guild_id)
+        if same_guild_active or in_vc:
+            vc_play = VOICE_MANAGER.play_in_vc(
+                token, query, guild_id=guild_id, user_id=author_id, quality=quality, track_info=track_info
+            )
+            if vc_play.get("ok"):
+                text_lines.append(f"> [VC] Streaming in VC: <#{vc_play['channel_id']}> (DAVE v{vc_play['dave_version']})")
+    except Exception:
+        pass
 
     text_msg = "\n".join(text_lines)
     card_title = f"{'PLAYING' if is_now_playing else 'QUEUED'}: {current_track['title'][:20].upper()}"
@@ -647,14 +667,21 @@ def handle_music_queue(bot, token, channel_id, args, state):
 
     return lines, "MUSIC QUEUE", text_msg
 
-def handle_music_stop(bot, token, channel_id, state):
+def handle_music_stop(bot, token, channel_id, state, guild_id=None):
     """
-    Text Command: .mstop / .stopmusic
-    Clears current channel queue and resets playback state.
+    Text Command: .mstop / .stopmusic / .vcstop
+    Clears current channel queue and stops active VC playback if connected.
     """
     prefix = state.get("prefix", ".")
     if channel_id in MUSIC_QUEUE:
         del MUSIC_QUEUE[channel_id]
+
+    vc_stopped = 0
+    try:
+        from .voice_engine import VOICE_MANAGER
+        vc_stopped = VOICE_MANAGER.stop_playback(token, guild_id=guild_id)
+    except Exception:
+        pass
 
     lines = [
         "MUSIC ENGINE HALTED",
@@ -662,17 +689,25 @@ def handle_music_stop(bot, token, channel_id, state):
         "Status: PLAYBACK STOPPED & QUEUE CLEARED",
         f"Play again: {prefix}mplay <song>"
     ]
-    text_msg = f"⏹️ **Music Playback Halted!** Queue cleared and music engine reset for this channel."
+    vc_note = " Active VC playback stopped." if vc_stopped else ""
+    text_msg = f"⏹️ **Music Playback Halted!** Queue cleared and music engine reset.{vc_note}"
     return lines, "MUSIC STOPPED", text_msg
 
-def handle_music_skip(bot, token, channel_id, state):
+def handle_music_skip(bot, token, channel_id, state, guild_id=None):
     """
     Text Command: .skip
-    Skips current playing song to the next song in the queue.
+    Skips current playing song to the next song in the queue (and skips active VC track).
     """
     prefix = state.get("prefix", ".")
+    vc_skipped = 0
+    try:
+        from .voice_engine import VOICE_MANAGER
+        vc_skipped = VOICE_MANAGER.skip_track(token, guild_id=guild_id)
+    except Exception:
+        pass
+
     q_data = MUSIC_QUEUE.get(channel_id)
-    if not q_data or (not q_data.get('current') and not q_data.get('queue')):
+    if (not q_data or (not q_data.get('current') and not q_data.get('queue'))) and not vc_skipped:
         lines = [
             "SKIP TRACK",
             "──────────────────────────────────────────",
@@ -680,6 +715,8 @@ def handle_music_skip(bot, token, channel_id, state):
         ]
         text_msg = f"⚠️ Nothing is currently playing to skip."
         return lines, "SKIP TRACK", text_msg
+    if (not q_data or (not q_data.get('current') and not q_data.get('queue'))) and vc_skipped:
+        return ["SKIPPED VC TRACK", "──────────────────────────────────────────", "Skipped active VC track."], "TRACK SKIPPED", "⏭️ **Skipped current VC track!**"
 
     old_track = q_data.get('current')
     if q_data.get('queue'):
@@ -704,33 +741,73 @@ def handle_music_skip(bot, token, channel_id, state):
 
     return lines, "TRACK SKIPPED", text_msg
 
-def handle_vcmusic(bot, token, channel_id, args, state):
+def handle_vcmusic(bot, token, channel_id, args, state, author_id=None, guild_id=None):
     """
-    Text Command: .vcmusic <query or URL>
-    Voice channel audio stream extractor using yt-dlp.
+    Text Command: .vcmusic [vc_channel_id] <query or URL> (alias: .vcplay)
+    Joins your current (or specified) Voice Channel with DAVE E2EE and streams audio live,
+    with direct stream link fallback when no VC session is active.
     """
     prefix = state.get("prefix", ".")
     if len(args) < 2:
         lines = [
-            "VOICE CHANNEL MUSIC STREAMER",
+            "VOICE CHANNEL MUSIC PLAYER",
             "──────────────────────────────────────────",
             f"Syntax: {prefix}vcmusic <song name or URL>",
+            f"Direct: {prefix}vcmusic <vc_channel_id> <song>",
+            f"Join:   {prefix}vcjoin [vc_channel_id] | {prefix}vcleave",
             "Examples:",
-            f"  {prefix}vcmusic lofi beats 24/7",
-            f"  {prefix}vcmusic https://youtu.be/5qap5aO4i9A",
+            f"  {prefix}vcmusic lofi beats",
+            f"  {prefix}vcmusic sc:nujabes",
             "──────────────────────────────────────────",
-            "Extracts raw voice channel Opus/AAC streams."
+            "Joins VC with DAVE E2EE & streams 48kHz Opus audio."
         ]
         text_msg = (
-            f"🎙️ **[ VOICE CHANNEL MUSIC EXTRACTOR ]**\n"
-            f"Syntax: `{prefix}vcmusic <song name or YouTube URL>`\n"
-            f"Example: `{prefix}vcmusic lofi beats` or `{prefix}vcmusic <url>`\n"
-            f"Extracts direct low-latency Opus/AAC voice streams via `yt-dlp`."
+            f"🎙️ **[ VOICE CHANNEL MUSIC PLAYER ]**\n"
+            f"• `{prefix}vcmusic <song / URL>` — Auto-join your VC & stream live audio (or `{prefix}vcjoin <vc_id>` first)\n"
+            f"• `{prefix}vcmusic <vc_channel_id> <song>` — Join specific VC channel and play\n"
+            f"• `{prefix}vcstop` / `{prefix}skip` / `{prefix}vcleave` — Control playback"
         )
         return lines, "VC MUSIC GUIDE", text_msg
 
-    query = " ".join(args[1:]).strip()
+    rest_args = args[1:]
+    explicit_vc = None
+    if len(rest_args) >= 2 and rest_args[0].isdigit() and len(rest_args[0]) >= 15:
+        explicit_vc = rest_args[0]
+        query = " ".join(rest_args[1:]).strip()
+    else:
+        query = " ".join(rest_args).strip()
+
     quality = state.get("music_quality", "high")
+    vc_note = ""
+    try:
+        from .voice_engine import VOICE_MANAGER
+        vc_res = VOICE_MANAGER.play_in_vc(
+            token, query, channel_id=explicit_vc, guild_id=guild_id if not explicit_vc else None,
+            user_id=author_id, quality=quality,
+        )
+        if vc_res.get("ok"):
+            tr = vc_res["track"]
+            lines = [
+                f"🔊 PLAYING IN VC: {tr['title'][:28]}",
+                "──────────────────────────────────────────",
+                f"Channel: #{vc_res['channel_id']}",
+                f"DAVE E2EE: v{vc_res['dave_version']} | {vc_res['mode'][:20]}",
+                f"Duration: {tr['duration_str']} | Queue Pos: #{vc_res['queue_pos']}",
+                "──────────────────────────────────────────",
+                f"Controls: {prefix}skip | {prefix}vcstop | {prefix}vcleave",
+            ]
+            text_msg = (
+                f"🎙️ **[ STREAMING LIVE IN VC `<#{vc_res['channel_id']}>` ]**\n"
+                f"• **Track:** [{tr['title']}]({tr['url']})\n"
+                f"• **Artist:** `{tr['uploader']}` | **Duration:** `{tr['duration_str']}`\n"
+                f"• **Voice Security:** DAVE v{vc_res['dave_version']} (`{vc_res['mode']}`)\n"
+                f"• **Stream Link:** [Open Audio Stream]({tr['audio_url']})"
+            )
+            return lines, f"VC PLAYING: {tr['title'][:20].upper()}", text_msg
+        vc_note = vc_res.get("error") or ""
+    except Exception as e:
+        vc_note = str(e)
+
     info = extract_audio_info(query, quality=quality)
 
     if not info:
@@ -738,9 +815,10 @@ def handle_vcmusic(bot, token, channel_id, args, state):
             f"VC Music: \"{query[:25]}\"",
             "──────────────────────────────────────────",
             "Status: STREAM EXTRACTION FAILED",
-            "Verify URL or search terms."
+            vc_note[:46] if vc_note else "Verify URL or search terms."
         ]
-        text_msg = f"❌ Unable to extract voice stream for `{query}`."
+        extra = f"\n• VC Status: `{vc_note}`" if vc_note else ""
+        text_msg = f"❌ Unable to extract voice stream for `{query}`.{extra}"
         return lines, "VC STREAM FAILED", text_msg
 
     lines = [
@@ -750,9 +828,13 @@ def handle_vcmusic(bot, token, channel_id, args, state):
         f"Duration: {info['duration_str']} | Bitrate: {info['bitrate']}",
         f"Codec: {info['acodec']} | Format: .{info['ext']}",
         "──────────────────────────────────────────",
-        "Voice Channel Stream Ready!"
+        vc_note[:46] if vc_note else "Voice Channel Stream Ready!"
     ]
 
+    vc_status_line = (
+        f"\n• ⚠️ **VC Playback Note:** {vc_note}"
+        if vc_note else ""
+    )
     text_msg = (
         f"🎙️ **[ VOICE CHANNEL AUDIO STREAM READY ]**\n"
         f"• **Title:** [{info['title']}]({info['url']})\n"
@@ -760,6 +842,7 @@ def handle_vcmusic(bot, token, channel_id, args, state):
         f"• **Duration:** `{info['duration_str']}` | **Views:** `{info['views_str']}`\n"
         f"• **Voice Codec:** `{info['acodec']}` ({info['bitrate']})\n"
         f"• 🔊 **Direct Voice Stream Link:** [Listen Voice Audio Stream]({info['audio_url']})"
+        f"{vc_status_line}"
     )
 
     return lines, f"VC STREAM: {info['title'][:20].upper()}", text_msg

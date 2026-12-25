@@ -116,6 +116,48 @@
         }
         .saved-link { color: var(--c2); text-decoration: none; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
         .saved-link:hover { text-decoration: underline; }
+        .studio-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+            gap: 16px;
+            margin-top: 24px;
+        }
+        .studio-card {
+            background: rgba(12, 14, 22, 0.36);
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            border: 1px solid rgba(255,255,255,0.14);
+            border-top: 2px solid var(--c1);
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .studio-card h3 {
+            font-family: 'Bebas Neue', sans-serif;
+            font-size: 24px;
+            letter-spacing: 1.4px;
+            color: #fff;
+            margin: 0;
+        }
+        .studio-card input[type="text"],
+        .studio-card select {
+            margin-bottom: 0;
+            padding: 9px 11px;
+            font-size: 12px;
+        }
+        .studio-out {
+            background: rgba(0,0,0,0.45);
+            border: 1px solid rgba(255,255,255,0.09);
+            padding: 10px 12px;
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 12px;
+            color: rgba(255,255,255,0.78);
+            max-height: 170px;
+            overflow-y: auto;
+            line-height: 1.45;
+            word-break: break-word;
+        }
         .saved-empty {
             grid-column: 1 / -1;
             padding: 48px 24px;
@@ -159,9 +201,64 @@
     <div class="scroll-counter"><span id="scrollPct">00</span>%</div>
 
     <!-- ═══ SAVED MEDIA & MESSAGES SECTION ═══ -->
-    <section id="hero">
-        <p class="hero-eyebrow">◈ Vault — Saved Media, Downloads & Messages</p>
-        <h1 class="hero-h1">SAVED MEDIA<br><em>&amp; MESSAGES</em></h1>
+    <section id="hero" style="padding-top:110px;">
+        <p class="hero-eyebrow">◈ Vault — Media Extractor, Voice &amp; Saved Messages</p>
+        <h1 class="hero-h1">MEDIA &amp; VOICE<br><em>VAULT STUDIO</em></h1>
+
+        <div class="studio-grid" id="mediaVoiceStudio">
+            <!-- Extract & Download Media -->
+            <div class="studio-card" id="studio-extract-box">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <h3>Extract &amp; Download</h3>
+                    <span class="saved-badge badge-music">AUDIO / VIDEO</span>
+                </div>
+                <input type="text" id="studioMediaTarget" placeholder="Song name, YouTube / SoundCloud / website URL...">
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" class="btn btn-secondary" style="flex:1; padding:8px 10px; font-size:13px;" onclick="studioExtract()">EXTRACT</button>
+                    <button type="button" class="btn" style="flex:1; padding:8px 10px; font-size:13px;" onclick="studioDownload('music')">DL AUDIO</button>
+                    <button type="button" class="btn btn-ghost-dark" style="flex:1; padding:8px 10px; font-size:13px;" onclick="studioDownload('video')">DL VIDEO</button>
+                </div>
+                <div id="studioExtractOut" class="studio-out">[READY] Enter a URL or query to extract stream links or download directly to your browser.</div>
+            </div>
+
+            <!-- Discord Voice Message Sender -->
+            <div class="studio-card" id="studio-voice-box" style="border-top-color:var(--c2);">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <h3>Send Voice Message</h3>
+                    <span class="saved-badge badge-video">NATIVE OGG WAVEFORM</span>
+                </div>
+                <div style="display:flex; gap:8px;">
+                    <input type="text" id="studioVoiceChannel" placeholder="Discord Text Channel ID" style="flex:1;">
+                    <button type="button" class="btn btn-ghost-dark" style="padding:0 12px; font-size:12px;" onclick="loadStudioChannels()">CHANNELS</button>
+                </div>
+                <select id="studioChannelPicker" style="display:none;" onchange="applyStudioPickedChannel('studioVoiceChannel')"></select>
+                <input type="text" id="studioVoiceTarget" placeholder="Song name or audio URL (optional if uploading/recording)">
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <input type="file" id="studioVoiceFile" accept="audio/*,video/*" style="flex:1; font-size:11px; color:rgba(255,255,255,0.72);">
+                    <button type="button" id="studioMicBtn" class="btn btn-ghost-dark" style="padding:8px 12px; font-size:12px;" onclick="toggleStudioMic()">MIC REC</button>
+                </div>
+                <button type="button" class="btn" style="padding:9px 14px; font-size:14px;" onclick="studioSendVoice()">SEND DISCORD VOICE MSG</button>
+                <div id="studioVoiceOut" class="studio-out">[READY] Sends a real native Discord voice message (waveform + Opus).</div>
+            </div>
+
+            <!-- Discord Voice Channel Player (DAVE E2EE) -->
+            <div class="studio-card" id="studio-vc-box">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <h3>Voice Channel Player</h3>
+                    <span class="saved-badge badge-msg" id="studioVcBadge">VC IDLE</span>
+                </div>
+                <input type="text" id="studioVcChannel" placeholder="Discord Voice Channel ID">
+                <input type="text" id="studioVcQuery" placeholder="Song name or URL to stream in VC...">
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                    <button type="button" class="btn btn-secondary" style="flex:1; padding:8px 10px; font-size:12px;" onclick="studioVcAction('join')">JOIN VC</button>
+                    <button type="button" class="btn" style="flex:1; padding:8px 10px; font-size:12px;" onclick="studioVcAction('play')">PLAY</button>
+                    <button type="button" class="btn btn-ghost-dark" style="padding:8px 10px; font-size:12px;" onclick="studioVcAction('skip')">SKIP</button>
+                    <button type="button" class="btn btn-ghost-dark" style="padding:8px 10px; font-size:12px;" onclick="studioVcAction('stop')">STOP</button>
+                    <button type="button" class="btn btn-danger" style="padding:8px 10px; font-size:12px;" onclick="studioVcAction('leave')">LEAVE</button>
+                </div>
+                <div id="studioVcOut" class="studio-out">[READY] Joins Discord VC with DAVE E2EE and streams Opus audio.</div>
+            </div>
+        </div>
 
         <div class="saved-tabs" id="savedTabs">
             <button class="saved-tab active" data-tab="all" onclick="setSavedTab('all')">All <span id="cnt-all">(0)</span></button>
@@ -281,6 +378,7 @@
                     if (activeSavedTab === 'music' && mt !== 'music') return;
                     if (activeSavedTab === 'video' && mt !== 'video') return;
                     const badgeCls = mt === 'video' ? 'badge-video' : 'badge-music';
+                    const fileUrl = item.filename ? `/api/media/file?type=${encodeURIComponent(mt)}&file=${encodeURIComponent(item.filename)}` : '';
                     cards.push({
                         kind: mt,
                         time: item.downloaded_at || '',
@@ -295,7 +393,10 @@
                                 <div class="saved-body">By: ${esc(item.uploader || 'Unknown')} · Source: ${esc(item.source || 'Web')}</div>
                                 <div class="saved-meta">
                                     <span>${esc(item.quality || '')} · ${esc(item.duration_str || 'N/A')} · ${esc(item.size_str || '')}</span>
-                                    ${item.url ? `<a class="saved-link" href="${esc(item.url)}" target="_blank" rel="noopener">Open ↗</a>` : ''}
+                                    <span style="display:flex; gap:10px;">
+                                        ${fileUrl ? `<a class="saved-link" href="${esc(fileUrl)}" download>Download ↓</a>` : ''}
+                                        ${item.url ? `<a class="saved-link" href="${esc(item.url)}" target="_blank" rel="noopener">Open ↗</a>` : ''}
+                                    </span>
                                 </div>
                             </div>`
                     });
@@ -339,7 +440,189 @@
             grid.innerHTML = cards.map(c => c.html).join('');
         }
 
-        document.addEventListener('DOMContentLoaded', loadSavedVault);
+        let _studioMicRec = null;
+        let _studioMicChunks = [];
+        let _studioRecordedBlob = null;
+
+        async function studioExtract() {
+            const target = (document.getElementById('studioMediaTarget')?.value || '').trim();
+            const out = document.getElementById('studioExtractOut');
+            if (!target) { out.textContent = '[!] Enter a URL or search query first.'; return; }
+            out.textContent = '[|] Extracting streams / searching...';
+            try {
+                const r = await fetch('/api/media/extract', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target }) });
+                const d = await r.json();
+                if (!r.ok || !d.ok) { out.textContent = `[x] ${d.error || 'Nothing found.'}`; return; }
+                out.innerHTML = d.items.slice(0, 6).map((it, idx) => {
+                    const url = String(it.url || '');
+                    const label = esc(it.title || it.kind || `Result ${idx + 1}`);
+                    return `<div style="margin-bottom:6px; padding-bottom:6px; border-bottom:1px solid rgba(255,255,255,0.06);"><strong>#${idx + 1} ${label}</strong> <span style="color:var(--c2);">(${esc(it.quality || it.duration_str || it.source || '')})</span><br>${/^https?:\/\//i.test(url) ? `<a class="saved-link" href="${esc(url)}" target="_blank" rel="noopener">Open Stream ↗</a>` : ''}</div>`;
+                }).join('');
+            } catch (e) { out.textContent = `[x] Request failed: ${e}`; }
+        }
+
+        async function studioDownload(mediaType) {
+            const target = (document.getElementById('studioMediaTarget')?.value || '').trim();
+            const out = document.getElementById('studioExtractOut');
+            if (!target) { out.textContent = '[!] Enter a URL or query first.'; return; }
+            out.textContent = `[|] Downloading ${mediaType}...`;
+            try {
+                const r = await fetch('/api/media/download', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target, media_type: mediaType }) });
+                const d = await r.json();
+                if (!r.ok || !d.ok) { out.textContent = `[x] ${d.error || 'Download failed.'}`; return; }
+                const dlUrl = d.download_url || '';
+                out.innerHTML = `[+] <strong>${esc(d.title || d.filename)}</strong> (${esc(d.size_str || '')} · ${esc(d.duration_str || '')})<br>${dlUrl ? `<a class="saved-link" href="${esc(dlUrl)}" download>Download File ↓</a>` : ''}`;
+                loadSavedVault();
+            } catch (e) { out.textContent = `[x] Download error: ${e}`; }
+        }
+
+        async function loadStudioChannels() {
+            const sel = document.getElementById('studioChannelPicker');
+            const out = document.getElementById('studioVoiceOut');
+            try {
+                const gr = await fetch('/api/discord/guilds');
+                const guilds = await gr.json();
+                if (!Array.isArray(guilds) || !guilds.length) { out.textContent = '[!] No Discord servers returned.'; return; }
+                const opts = ['<option value="">-- Select Channel (Text / Voice) --</option>'];
+                for (const g of guilds.slice(0, 8)) {
+                    const cr = await fetch(`/api/discord/channels?guild_id=${encodeURIComponent(g.id)}`);
+                    const chans = await cr.json();
+                    if (Array.isArray(chans)) {
+                        chans.filter(c => c.type === 0 || c.type === 2).slice(0, 20).forEach(c => {
+                            const kind = c.type === 2 ? 'VC' : '#';
+                            opts.push(`<option value="${esc(c.id)}" data-type="${c.type}" style="background:#000;">${esc(g.name)} | ${kind} ${esc(c.name)}</option>`);
+                        });
+                    }
+                }
+                sel.innerHTML = opts.join('');
+                sel.style.display = 'block';
+            } catch (e) { out.textContent = `[x] Channel load failed: ${e}`; }
+        }
+
+        function applyStudioPickedChannel(defaultInputId) {
+            const sel = document.getElementById('studioChannelPicker');
+            if (!sel || !sel.value) return;
+            const opt = sel.options[sel.selectedIndex];
+            const isVc = opt && opt.dataset && opt.dataset.type === '2';
+            const targetId = isVc ? 'studioVcChannel' : defaultInputId;
+            const inp = document.getElementById(targetId);
+            if (inp) inp.value = sel.value;
+        }
+
+        async function toggleStudioMic() {
+            const btn = document.getElementById('studioMicBtn');
+            const out = document.getElementById('studioVoiceOut');
+            if (_studioMicRec && _studioMicRec.state === 'recording') {
+                _studioMicRec.stop();
+                btn.textContent = 'MIC REC';
+                return;
+            }
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                _studioMicChunks = [];
+                _studioRecordedBlob = null;
+                _studioMicRec = new MediaRecorder(stream);
+                _studioMicRec.ondataavailable = e => { if (e.data && e.data.size > 0) _studioMicChunks.push(e.data); };
+                _studioMicRec.onstop = () => {
+                    _studioRecordedBlob = new Blob(_studioMicChunks, { type: _studioMicRec.mimeType || 'audio/webm' });
+                    stream.getTracks().forEach(t => t.stop());
+                    out.textContent = `[+] Mic clip ready (${Math.round(_studioRecordedBlob.size / 1024)} KB). Click SEND DISCORD VOICE MSG.`;
+                };
+                _studioMicRec.start();
+                btn.textContent = 'STOP REC';
+                out.textContent = '[REC] Recording from microphone... click STOP REC when done.';
+            } catch (e) { out.textContent = `[x] Microphone error: ${e}`; }
+        }
+
+        function _blobToBase64(blob) {
+            return new Promise((resolve, reject) => {
+                const r = new FileReader();
+                r.onload = () => resolve(String(r.result || ''));
+                r.onerror = reject;
+                r.readAsDataURL(blob);
+            });
+        }
+
+        async function studioSendVoice() {
+            const channelId = (document.getElementById('studioVoiceChannel')?.value || '').trim();
+            const target = (document.getElementById('studioVoiceTarget')?.value || '').trim();
+            const fileEl = document.getElementById('studioVoiceFile');
+            const out = document.getElementById('studioVoiceOut');
+            if (!/^\d+$/.test(channelId)) { out.textContent = '[!] Enter a numeric Discord Channel ID.'; return; }
+            out.textContent = '[|] Converting & uploading Discord Voice Message...';
+            try {
+                const payload = { channel_id: channelId };
+                if (fileEl && fileEl.files && fileEl.files[0]) {
+                    payload.audio_b64 = await _blobToBase64(fileEl.files[0]);
+                    payload.filename = fileEl.files[0].name;
+                } else if (_studioRecordedBlob) {
+                    payload.audio_b64 = await _blobToBase64(_studioRecordedBlob);
+                    payload.filename = 'mic-recording.webm';
+                } else if (target) {
+                    payload.target = target;
+                } else {
+                    out.textContent = '[!] Enter a song/URL, choose a file, or record from mic.';
+                    return;
+                }
+                const r = await fetch('/api/media/voice', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+                const d = await r.json();
+                if (!r.ok || !d.ok) { out.textContent = `[x] ${d.error || 'Voice send failed.'}`; return; }
+                _studioRecordedBlob = null;
+                out.textContent = `[+] Sent native Discord Voice Message (${Number(d.duration_secs || 0).toFixed(1)}s) to ch:${channelId}`;
+            } catch (e) { out.textContent = `[x] Voice send error: ${e}`; }
+        }
+
+        async function studioVcAction(action) {
+            const channelId = (document.getElementById('studioVcChannel')?.value || '').trim();
+            const query = (document.getElementById('studioVcQuery')?.value || '').trim();
+            const out = document.getElementById('studioVcOut');
+            const badge = document.getElementById('studioVcBadge');
+            out.textContent = `[|] VC ${action.toUpperCase()}...`;
+            try {
+                const r = await fetch('/api/vc', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action, channel_id: channelId || null, query }),
+                });
+                const d = await r.json();
+                if (!r.ok || !d.ok) { out.textContent = `[x] ${d.error || 'VC command failed.'}`; return; }
+                await refreshStudioVcStatus();
+                if (action === 'play' && d.track) {
+                    out.textContent = `[+] Streaming in VC ${d.channel_id || ''}: ${d.track.title || query}`;
+                } else if (action === 'join' && d.session) {
+                    out.textContent = `[+] Connected to VC ${d.session.channel_id} (DAVE v${d.session.dave_version})`;
+                } else if (action === 'leave') {
+                    out.textContent = '[MUTE] Disconnected from Voice Channel.';
+                } else {
+                    out.textContent = `[+] VC ${action.toUpperCase()} complete.`;
+                }
+            } catch (e) { out.textContent = `[x] VC error: ${e}`; }
+        }
+
+        async function refreshStudioVcStatus() {
+            const badge = document.getElementById('studioVcBadge');
+            if (!badge) return;
+            try {
+                const r = await fetch('/api/vc');
+                const d = await r.json();
+                const list = Array.isArray(d.sessions) ? d.sessions.filter(s => s && s.connected) : [];
+                if (list.length) {
+                    const s = list[0];
+                    badge.textContent = s.playing ? `PLAYING VC ${s.channel_id}` : `IN VC ${s.channel_id}`;
+                    badge.style.borderColor = '#00e676';
+                    badge.style.color = '#00e676';
+                } else {
+                    badge.textContent = 'VC IDLE';
+                    badge.style.borderColor = 'rgba(255,255,255,0.35)';
+                    badge.style.color = '#fff';
+                }
+            } catch (_) {}
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            loadSavedVault();
+            refreshStudioVcStatus();
+        });
     </script>
 </body>
 </html>

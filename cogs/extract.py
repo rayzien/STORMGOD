@@ -234,12 +234,9 @@ def _extract_via_ytdlp(url, timeout=25):
     # 1. Python module if installed
     try:
         import yt_dlp
-        opts = {
-            "quiet": True,
-            "skip_download": True,
-            "no_warnings": True,
-            "noplaylist": True,
-        }
+        from commands.media_engine import _build_ydl_base_opts
+        opts = _build_ydl_base_opts(url, referer=url)
+        opts["skip_download"] = True
         with yt_dlp.YoutubeDL(opts) as ydl:
             data = ydl.extract_info(url, download=False)
             if data and "entries" in data and data["entries"]:
@@ -253,7 +250,15 @@ def _extract_via_ytdlp(url, timeout=25):
     if data is None:
         try:
             proc = subprocess.run(
-                ["yt-dlp", "--dump-single-json", "--no-warnings", "--no-playlist", url],
+                [
+                    "yt-dlp",
+                    "--dump-single-json",
+                    "--no-warnings",
+                    "--no-playlist",
+                    "--extractor-args", "youtube:player_client=android_vr,android,web,tv",
+                    "--referer", url,
+                    url,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -684,7 +689,7 @@ def handle_extract(ctx):
                 return [f"Usage: {prefix}extract raw <1-{len(items)}>"], "EXTRACT RAW", f"Usage: `{prefix}extract raw <1-{len(items)}>`"
             chosen = items[idxs[0]]
             # Return text-only so user can copy/paste the direct stream URL cleanly
-            return None, None, f"🔗 **Stream #{idxs[0] + 1}** (`{chosen['kind']}` `{chosen['quality']}`):\n{chosen['url']}"
+            return None, None, f"[URL] **Stream #{idxs[0] + 1}** (`{chosen['kind']}` `{chosen['quality']}`):\n{chosen['url']}"
 
         if sub in ("dl", "download", "audio", "mp3"):
             idxs = _parse_indices(args[2:], len(items))
@@ -696,6 +701,7 @@ def handle_extract(ctx):
                 {
                     "target": items[i]["dl_target"] if items[i]["kind"] != "EMBED" else items[i]["url"],
                     "title": f"{session['title']} [{items[i]['quality']}]",
+                    "referer": session.get("url") or "",
                 }
                 for i in idxs
             ]

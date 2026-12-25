@@ -4,7 +4,7 @@ commands/utility_commands.py — AFK, Snipe, AutoReply, and Donation Text Comman
 import os
 import time
 import json
-from utils import read_config
+from utils import normalize_token, read_config, write_config
 
 # Snipe Cache: channel_id -> list of deleted message dicts [{author_name, author_id, content, time_str, timestamp}]
 SNIPE_CACHE = {}
@@ -12,6 +12,7 @@ SNIPE_CACHE = {}
 # AutoReply storage file
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AUTOREPLY_FILE = os.path.join(BASE_DIR, "autoreply.json")
+
 
 def load_autoreplies():
     if os.path.exists(AUTOREPLY_FILE):
@@ -22,12 +23,47 @@ def load_autoreplies():
             pass
     return {"enabled": True, "triggers": {}}
 
+
 def save_autoreplies(data):
     try:
         with open(AUTOREPLY_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
     except Exception as e:
         print(f"[STORMGOD AUTOREPLY] Error saving file: {e}")
+
+
+def get_merged_triggers(config=None):
+    """Returns active keyword triggers; uses config['custom_phrases'] as single source once present."""
+    cfg = config if isinstance(config, dict) else read_config()
+    if "custom_phrases" in cfg:
+        merged = {}
+        raw_phrases = cfg.get("custom_phrases") or ""
+        try:
+            plist = json.loads(raw_phrases) if raw_phrases else []
+            if isinstance(plist, list):
+                for item in plist:
+                    if not isinstance(item, dict):
+                        continue
+                    k = str(item.get("phrase") or "").strip().lower()
+                    v = str(item.get("reply") or "").strip()
+                    if k and v:
+                        merged[k] = v
+        except Exception:
+            pass
+        return merged
+
+    merged = {}
+    for trig, resp in (AUTOREPLY_DATA.get("triggers") or {}).items():
+        k = str(trig or "").strip().lower()
+        v = str(resp or "").strip()
+        if k and v:
+            merged[k] = v
+    return merged
+
+
+def _sync_triggers_to_config(triggers_dict):
+    clean_list = [{"phrase": k, "reply": v} for k, v in (triggers_dict or {}).items() if k and v]
+    write_config({"custom_phrases": json.dumps(clean_list)})
 
 # Global AutoReply Data
 AUTOREPLY_DATA = load_autoreplies()
@@ -55,85 +91,86 @@ def record_deleted_message(channel_id, author_name, author_id, content):
 
 def handle_afk(bot, token, channel_id, args, state, update_state_func):
     """
-    Text Command: .afk [on <msg> | off | status | message <msg>]
+    Text Command: .afk [on <msg> | off | status | msg <msg> | <msg>]
     Controls AFK auto-responder state and custom away message via chat.
+    Works even when Discord presence is Online (replies in DMs and @mentions/replies).
     """
     prefix = state.get("prefix", ".")
     config = read_config()
+    norm_tok = normalize_token(token or "")
+    token1 = normalize_token(config.get("token", ""))
+    token2 = normalize_token(config.get("token2", ""))
+    afk_key = "afk_msg2" if (norm_tok and norm_tok == token2 and norm_tok != token1) else "afk_msg1"
 
-    token1 = config.get("token", "")
-    token2 = config.get("token2", "")
-    afk_key = "afk_msg1" if token == token1 else ("afk_msg2" if token == token2 else "afk_msg1")
+    current_afk_enabled = str(config.get("afk_enabled", "false")).strip().lower() == "true"
+    current_msg = (config.get(afk_key) or config.get("afk_msg") or "").strip() or "I am currently AFK / away from keyboard."
 
-    current_afk_enabled = config.get("afk_enabled", "false") == "true"
-    current_msg = config.get(afk_key, "") or "I am currently AFK / away from keyboard."
-
-    if len(args) < 2:
+    if len(args) < 2 or args[1].lower() in ("status", "info", "check"):
         lines = [
             "AFK AUTO-RESPONDER MODULE",
-            "──────────────────────────────────────────",
-            f"Status: {'ENABLED (ONLINE)' if current_afk_enabled else 'DISABLED (OFFLINE)'}",
-            f"Message: \"{current_msg[:35]}\"",
-            "──────────────────────────────────────────",
-            f"Turn ON: {prefix}afk on [message]",
-            f"Turn OFF: {prefix}afk off"
+            "------------------------------------------",
+            f"Status: {'ENABLED (ACTIVE)' if current_afk_enabled else 'DISABLED'}",
+            f"Message: \"{current_msg[:38]}\"",
+            "Scope: DMs + Server @mentions/replies (even Online)",
+            "------------------------------------------",
+            f"Turn ON:  {prefix}afk on [message]",
+            f"Quick ON: {prefix}afk <message>",
+            f"Turn OFF: {prefix}afk off",
         ]
         text_msg = (
-            f"💤 **[ AFK AUTO-RESPONDER STATUS ]**\n"
-            f"• **Status:** `{ 'ENABLED' if current_afk_enabled else 'DISABLED' }`\n"
-            f"• **Current Away Message:** \"*{current_msg}*\"\n\n"
-            f"**Usage Commands:**\n"
-            f"- `{prefix}afk on [message]` — Enable AFK mode with optional message\n"
-            f"- `{prefix}afk off` — Disable AFK mode\n"
-            f"- `{prefix}afk msg <text>` — Set custom away message"
+            f"[AFK AUTO-RESPONDER STATUS]\n"
+            f"- Status: {'ENABLED' if current_afk_enabled else 'DISABLED'}\n"
+            f"- Away Message: \"{current_msg}\""
         )
         return lines, "AFK STATUS", text_msg
 
     subcmd = args[1].lower()
 
-    if subcmd == "on":
-        custom_msg = " ".join(args[2:]).strip() if len(args) > 2 else current_msg
-        update_state_func(token, {"afk_enabled": "true", afk_key: custom_msg})
-
-        lines = [
-            "AFK MODE ACTIVATED",
-            "──────────────────────────────────────────",
-            "Status: ENABLED (ONLINE)",
-            f"Away Msg: \"{custom_msg[:35]}\"",
-            "──────────────────────────────────────────",
-            f"Type {prefix}afk off to disable AFK."
-        ]
-        text_msg = f"💤 **AFK Mode Activated!** Auto-responder is **ON**.\n> Away Message: \"*{custom_msg}*\""
-        return lines, "AFK ACTIVATED", text_msg
-
-    elif subcmd in ["off", "disable", "stop"]:
+    if subcmd in ["off", "disable", "stop"]:
         update_state_func(token, {"afk_enabled": "false"})
-
         lines = [
             "AFK MODE DEACTIVATED",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
             "Status: DISABLED",
-            "Auto-responder halted."
+            "Auto-responder halted.",
         ]
-        text_msg = f"🟢 **AFK Mode Deactivated.** Auto-responder turned OFF."
-        return lines, "AFK DEACTIVATED", text_msg
+        return lines, "AFK DEACTIVATED", "[OFF] AFK Mode Deactivated."
 
     elif subcmd in ["msg", "message", "setmsg"]:
         if len(args) < 3:
             return handle_afk(bot, token, channel_id, [], state, update_state_func)
         new_msg = " ".join(args[2:]).strip()
-        update_state_func(token, {afk_key: new_msg})
-
+        update_state_func(token, {afk_key: new_msg, "afk_msg": new_msg})
         lines = [
             "AFK MESSAGE UPDATED",
-            "──────────────────────────────────────────",
-            f"New Away Msg: \"{new_msg[:35]}\"",
-            f"AFK Enabled: {current_afk_enabled}"
+            "------------------------------------------",
+            f"Away Msg: \"{new_msg[:38]}\"",
+            f"AFK Enabled: {current_afk_enabled}",
         ]
-        text_msg = f"✅ **AFK Message Updated!**\n> New Away Message: \"*{new_msg}*\""
-        return lines, "AFK MSG SAVED", text_msg
+        return lines, "AFK MSG SAVED", f"[+] AFK Message Updated: \"{new_msg}\""
 
-    return handle_afk(bot, token, channel_id, [], state, update_state_func)
+    else:
+        # Both `.afk on [msg]` and direct `.afk <msg>` enable AFK mode cleanly
+        if subcmd in ("on", "enable", "start"):
+            custom_msg = " ".join(args[2:]).strip() if len(args) > 2 else current_msg
+        else:
+            custom_msg = " ".join(args[1:]).strip() or current_msg
+        update_state_func(token, {"afk_enabled": "true", afk_key: custom_msg, "afk_msg": custom_msg})
+        try:
+            import utility_controller
+            utility_controller.AFK_COOLDOWNS.clear()
+        except Exception:
+            pass
+        lines = [
+            "AFK MODE ACTIVATED",
+            "------------------------------------------",
+            "Status: ENABLED (ACTIVE EVEN ONLINE)",
+            f"Away Msg: \"{custom_msg[:38]}\"",
+            "Replies inline to DMs + @mentions/replies.",
+            "------------------------------------------",
+            f"Turn off: {prefix}afk off",
+        ]
+        return lines, "AFK ACTIVATED", f"[AFK] AFK Mode Activated: \"{custom_msg}\""
 
 # --- SNIPE COMMAND HANDLER ---
 
@@ -149,22 +186,21 @@ def handle_snipe(bot, token, channel_id, args, state, update_state_func=None):
         sub = args[1].lower()
         if sub in ["on", "enable"] and update_state_func:
             update_state_func(token, {"snipe_enabled": "true"})
-            lines = ["SNIPE ENGINE ACTIVATED", "──────────────────────────────────────────", "Status: ENABLED (ONLINE)"]
-            return lines, "SNIPE ACTIVATED", f"🎯 **Snipe Module Enabled.** Message deletion tracking active."
+            lines = ["SNIPE ENGINE ACTIVATED", "------------------------------------------", "Status: ENABLED"]
+            return lines, "SNIPE ACTIVATED", "[ON] Snipe Module Enabled."
         elif sub in ["off", "disable"] and update_state_func:
             update_state_func(token, {"snipe_enabled": "false"})
-            lines = ["SNIPE ENGINE DEACTIVATED", "──────────────────────────────────────────", "Status: DISABLED"]
-            return lines, "SNIPE DEACTIVATED", f"🛑 **Snipe Module Disabled.**"
+            lines = ["SNIPE ENGINE DEACTIVATED", "------------------------------------------", "Status: DISABLED"]
+            return lines, "SNIPE DEACTIVATED", "[OFF] Snipe Module Disabled."
 
     if not deleted_list:
         lines = [
             "MESSAGE SNIPER ENGINE",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
             "Status: NO DELETED MESSAGES CACHED",
-            "Waiting for deleted message events."
+            "Waiting for deleted message events.",
         ]
-        text_msg = f"🎯 **[ MESSAGE SNIPER ]**\nNo recently deleted messages found in this channel."
-        return lines, "NO SNIPED MESSAGES", text_msg
+        return lines, "NO SNIPED MESSAGES", "[SNIPE] No recently deleted messages found in this channel."
 
     idx = 0
     if len(args) > 1 and args[1].isdigit():
@@ -176,142 +212,113 @@ def handle_snipe(bot, token, channel_id, args, state, update_state_func=None):
     entry = deleted_list[idx]
 
     lines = [
-        f"🎯 SNIPED MESSAGE #{idx + 1}",
-        "──────────────────────────────────────────",
-        f"Author: {entry['author_name'][:25]}",
-        f"Time: {entry['time_str']}",
-        f"Content: {entry['content'][:40]}",
-        "──────────────────────────────────────────",
-        f"Total Cached Snipes: {len(deleted_list)}"
+        f"SNIPED MESSAGE #{idx + 1}",
+        "------------------------------------------",
+        f"Author:  {entry['author_name'][:25]} ({entry['author_id']})",
+        f"Time:    {entry['time_str']}",
+        f"Content: {entry['content'][:42]}",
+        "------------------------------------------",
+        f"Total Cached: {len(deleted_list)} | Next: {prefix}snipe {idx + 2}",
     ]
-
-    text_msg = (
-        f"🎯 **[ SNIPED DELETED MESSAGE #{idx + 1}/{len(deleted_list)} ]**\n"
-        f"👤 **Author:** `{entry['author_name']}` (ID: `{entry['author_id']}`)\n"
-        f"🕒 **Time:** `{entry['time_str']}`\n"
-        f"💬 **Message Content:**\n> {entry['content']}\n\n"
-        f"*Type `{prefix}snipe 2` for older sniped messages or `{prefix}snipe off` to disable.*"
-    )
-
-    return lines, f"SNIPED: {entry['author_name'].upper()}", text_msg
+    return lines, f"SNIPED: {entry['author_name'].upper()}", ""
 
 
-# --- AUTOREPLY COMMAND HANDLER ---
+# --- AUTOREPLY / TRIGGER COMMAND HANDLER ---
 
 def handle_autoreply(bot, token, channel_id, args, state, update_state_func):
     """
-    Text Command: .autoreply [add <trigger> = <response> | remove <trigger> | list | on | off]
-    Manages keyword auto-replies.
+    Text Command: .autoreply / .trigger [add <trigger> = <response> | remove <trigger> | list | on | off]
+    Manages keyword auto-replies (synced to Supabase storm_config custom_phrases & local JSON).
     """
     prefix = state.get("prefix", ".")
     global AUTOREPLY_DATA
+    cfg = read_config()
+    triggers = get_merged_triggers(cfg)
+    ar_cfg_raw = cfg.get("autoreply_enabled")
+    is_on = (str(ar_cfg_raw).strip().lower() != "false") if ar_cfg_raw is not None else AUTOREPLY_DATA.get("enabled", True)
 
     if len(args) < 2:
-        triggers = AUTOREPLY_DATA.get("triggers", {})
-        is_on = AUTOREPLY_DATA.get("enabled", True)
-
         lines = [
-            "KEYWORD AUTO-REPLY ENGINE",
-            "──────────────────────────────────────────",
-            f"Engine Status: {'ENABLED' if is_on else 'DISABLED'}",
-            f"Active Triggers: {len(triggers)} keyword(s)",
-            "──────────────────────────────────────────",
-            f"Add: {prefix}autoreply add <kw> = <resp>",
-            f"List: {prefix}autoreply list",
-            f"Remove: {prefix}autoreply remove <kw>"
+            "KEYWORD TRIGGER & AUTO-REPLY ENGINE",
+            "------------------------------------------",
+            f"Status: {'ENABLED' if is_on else 'DISABLED'}",
+            f"Active Triggers: {len(triggers)}",
+            "------------------------------------------",
+            f"Add:    {prefix}trigger add <kw> = <resp>",
+            f"List:   {prefix}trigger list",
+            f"Remove: {prefix}trigger remove <kw>",
+            f"Toggle: {prefix}trigger on | off",
         ]
-
-        text_lines = [
-            f"🤖 **[ KEYWORD AUTO-REPLY ENGINE ]**",
-            f"• **Engine Status:** `{ 'ENABLED' if is_on else 'DISABLED' }`",
-            f"• **Total Active Triggers:** `{len(triggers)}` keyword(s)\n",
-            f"**Usage Commands:**",
-            f"- `{prefix}autoreply add <trigger> = <response>` — Add auto-reply",
-            f"- `{prefix}autoreply list` — View all registered triggers",
-            f"- `{prefix}autoreply remove <trigger>` — Delete a trigger",
-            f"- `{prefix}autoreply on` / `{prefix}autoreply off` — Toggle auto-reply engine"
-        ]
-
-        return lines, "AUTOREPLY MANAGER", "\n".join(text_lines)
+        return lines, "AUTOREPLY MANAGER", ""
 
     subcmd = args[1].lower()
 
     if subcmd == "add":
         full_text = " ".join(args[2:]).strip()
         if "=" not in full_text:
-            lines = ["INVALID SYNTAX", "──────────────────────────────────────────", f"Syntax: {prefix}autoreply add <trigger> = <response>"]
-            text_msg = f"⚠️ Invalid syntax. Usage: `{prefix}autoreply add <trigger> = <response>` (e.g. `{prefix}autoreply add hello = Hey there!`)."
-            return lines, "SYNTAX ERROR", text_msg
+            lines = ["INVALID SYNTAX", "------------------------------------------", f"Syntax: {prefix}trigger add <kw> = <response>"]
+            return lines, "SYNTAX ERROR", ""
 
         trigger, response = [part.strip() for part in full_text.split("=", 1)]
         if not trigger or not response:
-            lines = ["INVALID ENTRY", "──────────────────────────────────────────", "Trigger and response cannot be empty."]
-            text_msg = f"⚠️ Trigger and response text cannot be empty."
-            return lines, "ENTRY ERROR", text_msg
+            lines = ["INVALID ENTRY", "------------------------------------------", "Trigger and response cannot be empty."]
+            return lines, "ENTRY ERROR", ""
 
-        AUTOREPLY_DATA["triggers"][trigger.lower()] = response
+        triggers[trigger.lower()] = response
+        AUTOREPLY_DATA["triggers"] = triggers
         save_autoreplies(AUTOREPLY_DATA)
+        _sync_triggers_to_config(triggers)
 
         lines = [
-            "AUTO-REPLY ADDED",
-            "──────────────────────────────────────────",
-            f"Trigger: \"{trigger[:25]}\"",
-            f"Response: \"{response[:30]}\"",
-            "──────────────────────────────────────────",
-            "Saved successfully."
+            "TRIGGER ADDED (SYNCED)",
+            "------------------------------------------",
+            f"Trigger:  \"{trigger[:32]}\"",
+            f"Response: \"{response[:32]}\"",
+            "Replies inline ONLY to triggering user.",
         ]
-        text_msg = f"✅ **Auto-Reply Registered!**\n> 🔑 **Trigger:** `{trigger}`\n> 💬 **Response:** \"*{response}*\""
-        return lines, "TRIGGER ADDED", text_msg
+        return lines, "TRIGGER ADDED", ""
 
     elif subcmd in ["remove", "del", "delete"]:
         if len(args) < 3:
-            lines = ["MISSING TRIGGER", "──────────────────────────────────────────", f"Syntax: {prefix}autoreply remove <trigger>"]
-            text_msg = f"⚠️ Please specify the trigger to remove. Usage: `{prefix}autoreply remove <trigger>`"
-            return lines, "MISSING PARAM", text_msg
+            lines = ["MISSING TRIGGER", "------------------------------------------", f"Syntax: {prefix}trigger remove <trigger>"]
+            return lines, "MISSING PARAM", ""
 
         target = " ".join(args[2:]).strip().lower()
-        if target in AUTOREPLY_DATA["triggers"]:
-            del AUTOREPLY_DATA["triggers"][target]
+        if target in triggers:
+            del triggers[target]
+            AUTOREPLY_DATA["triggers"] = triggers
             save_autoreplies(AUTOREPLY_DATA)
-            lines = ["AUTO-REPLY REMOVED", "──────────────────────────────────────────", f"Removed trigger: '{target}'"]
-            text_msg = f"🗑️ **Auto-Reply Removed!** Trigger `{target}` deleted."
-            return lines, "TRIGGER REMOVED", text_msg
+            _sync_triggers_to_config(triggers)
+            lines = ["TRIGGER REMOVED", "------------------------------------------", f"Removed: '{target}'"]
+            return lines, "TRIGGER REMOVED", ""
         else:
-            lines = ["TRIGGER NOT FOUND", "──────────────────────────────────────────", f"No trigger matches: '{target}'"]
-            text_msg = f"❌ Trigger `{target}` not found in auto-reply database."
-            return lines, "NOT FOUND", text_msg
+            lines = ["TRIGGER NOT FOUND", "------------------------------------------", f"No trigger matches: '{target}'"]
+            return lines, "NOT FOUND", ""
 
     elif subcmd in ["list", "show", "all"]:
-        triggers = AUTOREPLY_DATA.get("triggers", {})
         if not triggers:
-            lines = ["NO ACTIVE TRIGGERS", "──────────────────────────────────────────", f"Add trigger: {prefix}autoreply add <kw> = <resp>"]
-            text_msg = f"ℹ️ No auto-reply triggers registered. Add one using `{prefix}autoreply add <trigger> = <response>`."
-            return lines, "NO TRIGGERS", text_msg
+            lines = ["NO ACTIVE TRIGGERS", "------------------------------------------", f"Add trigger: {prefix}trigger add <kw> = <resp>"]
+            return lines, "NO TRIGGERS", ""
 
-        lines = [f"AUTO-REPLY TRIGGERS ({len(triggers)})", "──────────────────────────────────────────"]
-        text_lines = [f"📋 **[ REGISTERED AUTO-REPLIES ({len(triggers)}) ]**\n"]
-
-        for idx, (trig, resp) in enumerate(triggers.items(), start=1):
-            lines.append(f"{idx}. '{trig}' -> '{resp[:25]}'")
-            text_lines.append(f"**{idx}.** Trigger: `{trig}`\n> Response: \"*{resp}*\"")
-
-        return lines, "AUTOREPLY LIST", "\n".join(text_lines)
+        lines = [f"REGISTERED TRIGGERS ({len(triggers)})", "------------------------------------------"]
+        for idx, (trig, resp) in enumerate(list(triggers.items())[:12], start=1):
+            lines.append(f"{idx}. '{trig[:18]}' -> '{resp[:26]}'")
+        return lines, "AUTOREPLY LIST", ""
 
     elif subcmd in ["on", "enable"]:
         AUTOREPLY_DATA["enabled"] = True
         save_autoreplies(AUTOREPLY_DATA)
-        lines = ["AUTOREPLY ENGINE ON", "──────────────────────────────────────────", "Status: ENABLED"]
-        text_msg = f"🟢 **Auto-Reply Engine Enabled.**"
-        return lines, "AUTOREPLY ON", text_msg
+        update_state_func(token, {"autoreply_enabled": "true"})
+        return ["AUTOREPLY ENGINE ON", "------------------------------------------", "Status: ENABLED"], "AUTOREPLY ON", ""
 
     elif subcmd in ["off", "disable"]:
         AUTOREPLY_DATA["enabled"] = False
         save_autoreplies(AUTOREPLY_DATA)
-        lines = ["AUTOREPLY ENGINE OFF", "──────────────────────────────────────────", "Status: DISABLED"]
-        text_msg = f"🔴 **Auto-Reply Engine Disabled.**"
-        return lines, "AUTOREPLY OFF", text_msg
+        update_state_func(token, {"autoreply_enabled": "false"})
+        return ["AUTOREPLY ENGINE OFF", "------------------------------------------", "Status: DISABLED"], "AUTOREPLY OFF", ""
 
     return handle_autoreply(bot, token, channel_id, [], state, update_state_func)
+
 
 # --- DONATE COMMAND HANDLER ---
 
@@ -322,24 +329,11 @@ def handle_donate(prefix):
     """
     lines = [
         "STORMGOD DEVELOPER DONATIONS",
-        "──────────────────────────────────────────",
+        "------------------------------------------",
         "Developed by: rayzien",
-        "Support tier: Lifetime Free & Open",
-        "──────────────────────────────────────────",
-        "Crypto USDT (TRC20): T...[Contact rayzien]",
-        "PayPal / UPI: contact rayzien",
-        "──────────────────────────────────────────",
-        f"Check dashboard Premium for perks!"
+        "Support tier: Open Source & Free",
+        "------------------------------------------",
+        "Direct Support: Contact rayzien",
+        "Dashboard: /pages/premium.html",
     ]
-
-    text_msg = (
-        "❤️ **[ SUPPORT STORMGOD & DEVELOPER RAYZIEN ]**\n"
-        "STORMGOD is actively maintained as a powerful selfbot framework!\n\n"
-        "**Ways to Support Development:**\n"
-        "• 🌟 **Star & Share:** Spread STORMGOD with friends\n"
-        "• 💎 **Premium Membership:** Unlock multi-node priority capabilities\n"
-        "• 🎁 **Direct Support / Tips:** Contact `rayzien` for official developer donation addresses\n\n"
-        "*Thank you for supporting STORMGOD!*"
-    )
-
-    return lines, "SUPPORT & DONATIONS", text_msg
+    return lines, "SUPPORT & DONATIONS", ""

@@ -45,7 +45,7 @@
     <div class="scroll-counter"><span id="scrollPct">00</span>%</div>
 
     <!-- ═══ SETTINGS SECTION ═══ -->
-    <section id="hero">
+    <section id="hero" style="padding-top:110px;">
         <p class="hero-eyebrow">◈ Config — Preferences</p>
         <h1 class="hero-h1">SYSTEM<br><em>SETTINGS</em></h1>
         
@@ -56,6 +56,18 @@
                 <div class="card-icon">◈</div>
                 <h3>System Parameters</h3>
                 <p style="margin-bottom:20px;">Toggles and engine parameters.</p>
+
+                <div style="margin-bottom:18px; padding:12px 14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1); border-left:2px solid var(--c2); border-radius:4px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
+                        <span style="font-family:'Space Grotesk'; font-size:12px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:#fff;">Command Access Mode</span>
+                        <span class="sg-access-mode-badge" style="font-family:'Space Grotesk'; font-size:10px; font-weight:700; letter-spacing:0.1em; color:var(--c2);">PRIVATE</span>
+                    </div>
+                    <div style="display:flex; gap:8px;">
+                        <button type="button" class="btn sg-access-private-btn" style="flex:1; padding:8px 10px; font-size:13px;" onclick="setAccessMode('private')">PRIVATE (SELF)</button>
+                        <button type="button" class="btn btn-ghost-dark sg-access-public-btn" style="flex:1; padding:8px 10px; font-size:13px;" onclick="setAccessMode('public')">PUBLIC (EVERYONE)</button>
+                    </div>
+                    <div class="sg-access-mode-desc" style="margin-top:8px; font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.52); line-height:1.4;">Private: Only you &amp; allowed IDs can run commands.</div>
+                </div>
                 
                 <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-top:20px; margin-bottom:15px;">
                     <div>
@@ -145,7 +157,7 @@
                 <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">AFK Auto-Responder (.afk)</span>
-                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Auto-reply to incoming Direct Messages when AFK</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Auto-reply in DMs &amp; server @mentions/replies (even Online)</span>
                     </div>
                     <div class="toggle-switch" id="afkSwitch" onclick="toggleAFKEngine()"></div>
                 </div>

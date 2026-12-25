@@ -42,9 +42,19 @@
     <div id="header-placeholder"></div>
 
     <section id="hero" style="min-height:auto; padding-top:100px;">
-        <div style="margin-bottom:40px;">
+        <div style="margin-bottom:28px;">
             <p class="hero-eyebrow">◈ Accounts — Add Token &amp; Load Profile Live</p>
             <h1 class="hero-h1">USER <br><em>PROFILES</em></h1>
+        </div>
+        <div id="profiles-access-mode-bar" style="margin-bottom:24px; padding:18px 22px; background:rgba(12,14,20,0.34); backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); border:1px solid rgba(255,255,255,0.14); border-left:3px solid var(--c2); display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap;">
+            <div>
+                <div style="font-family:'Bebas Neue',sans-serif; font-size:24px; letter-spacing:1.4px; color:#fff; line-height:1;">COMMAND ACCESS SWITCH <span class="sg-access-mode-badge" style="color:var(--c2); margin-left:8px;">PRIVATE</span></div>
+                <div class="sg-access-mode-desc" style="font-family:'Space Grotesk',sans-serif; font-size:12px; color:rgba(255,255,255,0.62); margin-top:4px;">Private: Only you &amp; allowed IDs can run commands.</div>
+            </div>
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                <button type="button" class="btn sg-access-private-btn" style="padding:10px 18px; font-size:14px;" onclick="setAccessMode('private')">PRIVATE (SELF ONLY)</button>
+                <button type="button" class="btn btn-ghost-dark sg-access-public-btn" style="padding:10px 18px; font-size:14px;" onclick="setAccessMode('public')">PUBLIC (EVERYONE)</button>
+            </div>
         </div>
         <div class="cards" style="align-items:flex-start;" id="profiles-container">
             <!-- Dynamic Profiles injected here by common.js -->

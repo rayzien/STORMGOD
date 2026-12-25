@@ -14,8 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-from image_renderer import generate_glass_card
-from utils import BASE_DIR, send_file_to_discord, send_image_to_discord
+from utils import BASE_DIR, send_file_to_discord
 
 # Per-(channel_id, author_id) search session caches
 SEARCH_SESSIONS = {
@@ -160,7 +159,78 @@ DEFAULT_QUALITY = {
 
 DEFAULT_SEARCH_COUNT = 25
 DEFAULT_PER_PAGE = 10
-MAX_DISCORD_UPLOAD_BYTES = 24 * 1024 * 1024  # Attempt upload up to 24 MB; 413 handled gracefully
+MAX_DISCORD_UPLOAD_BYTES = 24 * 1024 * 1024  # Attempt upload up to 24 MB; 413 handled with audio fit/fallback
+DISCORD_SAFE_UPLOAD_BYTES = 9_500_000      # Non-Nitro Discord servers cap uploads at ~10 MB
+_YTDLP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _sanitize_http_referer(referer):
+    s = str(referer or "").strip()
+    if not s or any(c in s for c in ("\r", "\n", "\x00")):
+        return ""
+    return s if is_url(s) else ""
+
+
+def _build_ydl_base_opts(target="", referer=""):
+    """Shared yt-dlp options with resilient YouTube client fallbacks and optional cookie support."""
+    headers = {"User-Agent": _YTDLP_UA}
+    safe_ref = _sanitize_http_referer(referer)
+    if safe_ref:
+        headers["Referer"] = safe_ref
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 20,
+        "retries": 2,
+        "http_headers": headers,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android_vr", "android", "web", "tv"],
+            }
+        },
+    }
+    cookie_path = (os.getenv("YT_DLP_COOKIES") or os.path.join(BASE_DIR, "cookies.txt")).strip()
+    if cookie_path and os.path.isfile(cookie_path):
+        opts["cookiefile"] = cookie_path
+    return opts
+
+
+def build_media_download_url(media_type, filename):
+    """Returns a public HTTP download URL for a saved media file when hosted on Render/configured domain."""
+    from urllib.parse import quote_plus
+    base = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    rel = f"/api/media/file?type={quote_plus(str(media_type))}&file={quote_plus(str(filename))}"
+    return f"{base}{rel}" if base else rel
+
+
+def compress_audio_for_discord(filepath, target_bytes=DISCORD_SAFE_UPLOAD_BYTES):
+    """Re-encodes an oversized audio file into a compact MP3 under target_bytes using ffmpeg."""
+    if not filepath or not os.path.exists(filepath) or not has_ffmpeg():
+        return None
+    base, _ = os.path.splitext(filepath)
+    out_path = f"{base}.{uuid.uuid4().hex[:6]}.discord_fit.mp3"
+    for bitrate in ("96k", "64k", "48k", "32k"):
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", filepath, "-vn", "-ac", "1", "-ar", "44100",
+            "-c:a", "libmp3lame", "-b:a", bitrate, out_path,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) <= target_bytes:
+                return out_path
+        except Exception:
+            break
+    if os.path.exists(out_path):
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+    return None
 
 # Canonical music quality presets + aliases
 MUSIC_QUALITY_PRESETS = {
@@ -416,7 +486,9 @@ def detect_source_name(url_or_extractor):
     lower = raw.lower()
     for key, label in [
         ("youtube", "YouTube"),
+        ("ytsearch", "YouTube"),
         ("soundcloud", "SoundCloud"),
+        ("scsearch", "SoundCloud"),
         ("tiktok", "TikTok"),
         ("instagram", "Instagram"),
         ("twitter", "Twitter/X"),
@@ -457,11 +529,17 @@ def get_presets_table(media_type):
 def resolve_search_target(query, max_results=DEFAULT_SEARCH_COUNT):
     """
     Turns a user query into (yt_dlp_target, clean_query, source_label).
-    Supports direct URLs (including playlists) and site prefixes like sc:, yt:, bil:, dm:.
+    Supports direct URLs, explicit yt-dlp search schemes (scsearch1:), and site prefixes (sc:, yt:, bil:, dm:).
     """
     q = (query or "").strip()
     if is_url(q):
         return q, q, detect_source_name(q)
+
+    raw_scheme = re.match(r"^([a-z]+search\d*):(.+)$", q, re.IGNORECASE)
+    if raw_scheme:
+        scheme = raw_scheme.group(1).lower()
+        rest = raw_scheme.group(2).strip()
+        return f"{scheme}:{rest}", rest, detect_source_name(scheme)
 
     match = re.match(r"^([a-zA-Z]+):(.+)$", q)
     if match:
@@ -510,6 +588,16 @@ def _normalize_entry(entry, fallback_source="YouTube"):
     }
 
 
+def _has_explicit_search_prefix(query):
+    raw = str(query or "").strip().lower()
+    if re.match(r"^[a-z]+search\d*:", raw):
+        return True
+    if ":" in raw:
+        prefix = raw.split(":", 1)[0].strip()
+        return prefix in SEARCH_PREFIXES
+    return False
+
+
 def perform_media_search(query, max_results=DEFAULT_SEARCH_COUNT, timeout=30):
     """
     Searches YouTube or another supported source via yt-dlp.
@@ -519,61 +607,72 @@ def perform_media_search(query, max_results=DEFAULT_SEARCH_COUNT, timeout=30):
     if not clean_query:
         return [], "", source_label
 
+    candidates = [(search_target, source_label)]
+    has_explicit_prefix = _has_explicit_search_prefix(query)
+    if not is_url(query) and not has_explicit_prefix:
+        candidates.append((f"scsearch{max_results}:{clean_query}", "SoundCloud"))
+
     # 1. Try yt_dlp Python module if installed
     try:
         import yt_dlp
-        ydl_opts = {
-            "extract_flat": "in_playlist",
-            "quiet": True,
-            "skip_download": True,
-            "no_warnings": True,
-            "ignoreerrors": True,
-            "default_search": "ytsearch",
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(search_target, download=False)
-            if info:
-                entries = info.get("entries") if "entries" in info else [info]
-                results = []
-                for entry in (entries or []):
-                    item = _normalize_entry(entry, fallback_source=source_label)
-                    if item and item["url"]:
-                        results.append(item)
-                    if len(results) >= max_results:
-                        break
-                if results:
-                    return results, clean_query, source_label
+        for target_spec, cand_label in candidates:
+            ydl_opts = _build_ydl_base_opts(target_spec)
+            ydl_opts.update({
+                "extract_flat": "in_playlist",
+                "skip_download": True,
+                "ignoreerrors": True,
+                "default_search": "ytsearch",
+            })
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(target_spec, download=False)
+                    if info:
+                        entries = info.get("entries") if "entries" in info else [info]
+                        results = []
+                        for entry in (entries or []):
+                            item = _normalize_entry(entry, fallback_source=cand_label)
+                            if item and item["url"]:
+                                results.append(item)
+                            if len(results) >= max_results:
+                                break
+                        if results:
+                            return results, clean_query, cand_label
+            except Exception as inner_e:
+                print(f"[MEDIA ENGINE] yt_dlp search candidate failed ({target_spec}): {inner_e}")
     except ImportError:
         pass
     except Exception as e:
         print(f"[MEDIA ENGINE] yt_dlp module search fallback: {e}")
 
     # 2. Subprocess CLI fallback (always works with system yt-dlp)
-    try:
-        cmd = [
-            "yt-dlp",
-            "--dump-single-json",
-            "--flat-playlist",
-            "--no-warnings",
-            "--ignore-errors",
-            "--playlist-end", str(max_results),
-            "--default-search", "ytsearch",
-            search_target,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if proc.stdout:
-            data = json.loads(proc.stdout)
-            entries = data.get("entries") if "entries" in data else [data]
-            results = []
-            for entry in (entries or []):
-                item = _normalize_entry(entry, fallback_source=source_label)
-                if item and item["url"]:
-                    results.append(item)
-                if len(results) >= max_results:
-                    break
-            return results, clean_query, source_label
-    except Exception as e:
-        print(f"[MEDIA ENGINE] yt-dlp CLI search exception: {e}")
+    for target_spec, cand_label in candidates:
+        try:
+            cmd = [
+                "yt-dlp",
+                "--dump-single-json",
+                "--flat-playlist",
+                "--no-warnings",
+                "--ignore-errors",
+                "--playlist-end", str(max_results),
+                "--default-search", "ytsearch",
+                "--extractor-args", "youtube:player_client=android_vr,android,web,tv",
+                target_spec,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            if proc.stdout:
+                data = json.loads(proc.stdout)
+                entries = data.get("entries") if "entries" in data else [data]
+                results = []
+                for entry in (entries or []):
+                    item = _normalize_entry(entry, fallback_source=cand_label)
+                    if item and item["url"]:
+                        results.append(item)
+                    if len(results) >= max_results:
+                        break
+                if results:
+                    return results, clean_query, cand_label
+        except Exception as e:
+            print(f"[MEDIA ENGINE] yt-dlp CLI search exception ({target_spec}): {e}")
 
     return [], clean_query, source_label
 
@@ -836,7 +935,7 @@ def handle_quality_command(media_type, args, state, update_state_func):
     return lines, f"{label} QUALITY UPDATED", text_msg
 
 
-def _build_download_cmd(target, media_type, canonical_quality, output_dir, is_direct_url):
+def _build_download_cmd(target, media_type, canonical_quality, output_dir, is_direct_url, referer=""):
     ffmpeg_ok = has_ffmpeg()
     presets = get_presets_table(media_type)
     preset = presets[canonical_quality]
@@ -848,9 +947,14 @@ def _build_download_cmd(target, media_type, canonical_quality, output_dir, is_di
         "--no-progress",
         "--restrict-filenames",
         "--no-playlist",
+        "--extractor-args", "youtube:player_client=android_vr,android,web,tv",
+        "--user-agent", _YTDLP_UA,
         "--print", "after_move:filepath",
         "-o", out_template,
     ]
+    safe_ref = _sanitize_http_referer(referer)
+    if safe_ref:
+        cmd.extend(["--referer", safe_ref])
 
     if media_type == "music":
         cmd.extend(["-f", preset["format"]])
@@ -866,12 +970,10 @@ def _build_download_cmd(target, media_type, canonical_quality, output_dir, is_di
         if ffmpeg_ok:
             cmd.extend(["--merge-output-format", "mp4"])
 
-    # Also write info.json? Easier: fetch lightweight metadata JSON separately via --dump-single-json?
-    # Better: print JSON metadata + filepath in one yt-dlp call!
     cmd.extend(["--print", "%(.{id,title,uploader,channel,duration,webpage_url,extractor_key})j"])
 
-    if not is_direct_url:
-        target = f"ytsearch1:{target}"
+    if not is_direct_url and not re.match(r"^[a-z]+search\d*:", target, re.IGNORECASE):
+        target, _, _ = resolve_search_target(target, max_results=1)
     cmd.append(target)
     return cmd
 
@@ -899,12 +1001,58 @@ def _parse_download_stdout(stdout):
     return meta, filepath
 
 
-def download_media(url_or_query, media_type, quality, timeout=300):
+def _ffmpeg_extract_audio_url(direct_url, output_dir, canonical_q, preset, referer="", timeout=180):
+    """Fallback using ffmpeg directly on a direct video/HLS/audio URL to extract MP3/audio."""
+    if not has_ffmpeg() or not is_url(direct_url):
+        return None
+    slug = uuid.uuid4().hex[:10]
+    ext = preset["audio_format"] if preset["audio_format"] in ("mp3", "flac") else "mp3"
+    out_path = os.path.join(output_dir, f"extracted_{slug}.{ext}")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    safe_ref = _sanitize_http_referer(referer)
+    if safe_ref:
+        cmd.extend(["-headers", f"Referer: {safe_ref}\r\nUser-Agent: {_YTDLP_UA}\r\n"])
+    else:
+        cmd.extend(["-user_agent", _YTDLP_UA])
+    cmd.extend(["-i", direct_url, "-vn"])
+    if ext == "flac":
+        cmd.extend(["-c:a", "flac"])
+    else:
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", preset["bitrate"] if preset["bitrate"] != "lossless" else "320k"])
+    cmd.append(out_path)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            size_bytes = os.path.getsize(out_path)
+            return {
+                "ok": True,
+                "error": "",
+                "filepath": out_path,
+                "filename": os.path.basename(out_path),
+                "size_bytes": size_bytes,
+                "size_str": format_filesize(size_bytes),
+                "title": os.path.basename(urlparse(direct_url).path) or f"Extracted Audio ({slug})",
+                "uploader": detect_source_name(direct_url),
+                "duration_str": "N/A",
+                "url": direct_url,
+                "source": detect_source_name(direct_url),
+                "quality": canonical_q,
+                "quality_label": preset["label"],
+                "download_url": build_media_download_url("music", os.path.basename(out_path)),
+            }
+    except Exception:
+        pass
+    if os.path.exists(out_path):
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+    return None
+
+
+def download_media(url_or_query, media_type, quality, timeout=300, referer=""):
     """
-    Downloads a single audio or video item from YouTube or any yt-dlp supported site.
-    Returns dict with keys:
-      ok, error, filepath, filename, size_bytes, size_str, title, uploader,
-      duration_str, url, source, quality, quality_label
+    Downloads a single audio or video item from YouTube, SoundCloud, or any yt-dlp/ffmpeg source.
     """
     target = (url_or_query or "").strip()
     if not target:
@@ -914,157 +1062,170 @@ def download_media(url_or_query, media_type, quality, timeout=300):
     output_dir = DOWNLOAD_DIRS[media_type]
     os.makedirs(output_dir, exist_ok=True)
     direct = is_url(target)
+    resolved_target, clean_q, source_label = resolve_search_target(target, max_results=1)
+    has_explicit_prefix = _has_explicit_search_prefix(target)
+    dl_candidates = [resolved_target]
+    if not direct and not has_explicit_prefix and clean_q:
+        dl_candidates.append(f"scsearch1:{clean_q}")
+
+    last_err = ""
 
     # First try yt_dlp Python module if installed
     try:
         import yt_dlp
         ffmpeg_ok = has_ffmpeg()
         out_template = os.path.join(output_dir, "%(title).70s [%(id)s].%(ext)s")
-        final_paths = []
 
-        def _hook(d):
-            if d.get("status") == "finished" and d.get("filename"):
-                final_paths.append(d["filename"])
+        for dl_target in dl_candidates:
+            final_paths = []
 
-        ydl_opts = {
-            "outtmpl": out_template,
-            "restrictfilenames": True,
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "progress_hooks": [_hook],
-        }
-        if media_type == "music":
-            ydl_opts["format"] = preset["format"]
-            if ffmpeg_ok:
-                ydl_opts["postprocessors"] = [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": preset["audio_format"],
-                    "preferredquality": preset["audio_quality"].rstrip("K"),
-                }]
-        else:
-            ydl_opts["format"] = preset["format"] if ffmpeg_ok else preset["format_no_ffmpeg"]
-            if ffmpeg_ok:
-                ydl_opts["merge_output_format"] = "mp4"
+            def _hook(d):
+                if d.get("status") == "finished" and d.get("filename"):
+                    final_paths.append(d["filename"])
 
-        dl_target = target if direct else f"ytsearch1:{target}"
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(dl_target, download=True)
-            if info and "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            if not info:
-                return {"ok": False, "error": "No downloadable media found."}
+            ydl_opts = _build_ydl_base_opts(dl_target, referer=referer)
+            ydl_opts.update({
+                "outtmpl": out_template,
+                "restrictfilenames": True,
+                "progress_hooks": [_hook],
+            })
+            if media_type == "music":
+                ydl_opts["format"] = preset["format"]
+                if ffmpeg_ok:
+                    ydl_opts["postprocessors"] = [{
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": preset["audio_format"],
+                        "preferredquality": preset["audio_quality"].rstrip("K"),
+                    }]
+            else:
+                ydl_opts["format"] = preset["format"] if ffmpeg_ok else preset["format_no_ffmpeg"]
+                if ffmpeg_ok:
+                    ydl_opts["merge_output_format"] = "mp4"
 
-            filepath = None
-            requested = info.get("requested_downloads") or []
-            if requested and requested[0].get("filepath"):
-                filepath = requested[0]["filepath"]
-            elif final_paths:
-                cand = final_paths[-1]
-                if media_type == "music" and ffmpeg_ok:
-                    base, _ = os.path.splitext(cand)
-                    alt = f"{base}.{preset['audio_format']}"
-                    filepath = alt if os.path.exists(alt) else cand
-                else:
-                    filepath = cand
-            if not filepath or not os.path.exists(filepath):
-                return {"ok": False, "error": "Download completed but file could not be located."}
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(dl_target, download=True)
+                    if info and "entries" in info and info["entries"]:
+                        info = info["entries"][0]
+                    if not info:
+                        last_err = "No downloadable media found."
+                        continue
 
+                    filepath = None
+                    requested = info.get("requested_downloads") or []
+                    if requested and requested[0].get("filepath"):
+                        filepath = requested[0]["filepath"]
+                    elif final_paths:
+                        cand = final_paths[-1]
+                        if media_type == "music" and ffmpeg_ok:
+                            base, _ = os.path.splitext(cand)
+                            alt = f"{base}.{preset['audio_format']}"
+                            filepath = alt if os.path.exists(alt) else cand
+                        else:
+                            filepath = cand
+                    if not filepath or not os.path.exists(filepath):
+                        last_err = "Download completed but file could not be located."
+                        continue
+
+                    size_bytes = os.path.getsize(filepath)
+                    fname = os.path.basename(filepath)
+                    page_url = info.get("webpage_url") or (target if direct else "")
+                    source = detect_source_name(info.get("extractor_key") or page_url or source_label)
+                    return {
+                        "ok": True,
+                        "error": "",
+                        "filepath": filepath,
+                        "filename": fname,
+                        "size_bytes": size_bytes,
+                        "size_str": format_filesize(size_bytes),
+                        "title": info.get("title") or fname,
+                        "uploader": info.get("uploader") or info.get("channel") or "Unknown",
+                        "duration_str": format_duration(info.get("duration")),
+                        "url": page_url,
+                        "source": source,
+                        "quality": canonical_q,
+                        "quality_label": preset["label"],
+                        "download_url": build_media_download_url(media_type, fname),
+                    }
+            except Exception as inner_e:
+                last_err = str(inner_e)
+                print(f"[MEDIA ENGINE] yt_dlp module download fallback ({dl_target}): {inner_e}")
+    except ImportError:
+        pass
+
+    # Subprocess CLI fallback across candidates
+    for dl_target in dl_candidates:
+        cmd = _build_download_cmd(dl_target, media_type, canonical_q, output_dir, is_url(dl_target), referer=referer)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            last_err = f"Download timed out after {timeout}s."
+            continue
+        except FileNotFoundError:
+            last_err = "yt-dlp is not installed on this machine."
+            break
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+        if proc.returncode != 0:
+            err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+            last_err = _trim(err_lines[-1] if err_lines else f"yt-dlp exited with code {proc.returncode}", 180)
+            continue
+
+        meta, filepath = _parse_download_stdout(proc.stdout)
+        if not filepath:
+            item_id = meta.get("id")
+            if item_id:
+                for name in os.listdir(output_dir):
+                    if f"[{item_id}]" in name and not name.endswith(".part"):
+                        cand = os.path.join(output_dir, name)
+                        if os.path.isfile(cand):
+                            filepath = cand
+                            break
+        if filepath and os.path.exists(filepath):
             size_bytes = os.path.getsize(filepath)
-            page_url = info.get("webpage_url") or (target if direct else "")
-            source = detect_source_name(info.get("extractor_key") or page_url)
+            fname = os.path.basename(filepath)
+            page_url = meta.get("webpage_url") or (target if direct else "")
+            source = detect_source_name(meta.get("extractor_key") or page_url or source_label)
             return {
                 "ok": True,
                 "error": "",
                 "filepath": filepath,
-                "filename": os.path.basename(filepath),
+                "filename": fname,
                 "size_bytes": size_bytes,
                 "size_str": format_filesize(size_bytes),
-                "title": info.get("title") or os.path.basename(filepath),
-                "uploader": info.get("uploader") or info.get("channel") or "Unknown",
-                "duration_str": format_duration(info.get("duration")),
+                "title": meta.get("title") or fname,
+                "uploader": meta.get("uploader") or meta.get("channel") or "Unknown",
+                "duration_str": format_duration(meta.get("duration")),
                 "url": page_url,
                 "source": source,
                 "quality": canonical_q,
                 "quality_label": preset["label"],
+                "download_url": build_media_download_url(media_type, fname),
             }
-    except ImportError:
-        pass
-    except Exception as e:
-        print(f"[MEDIA ENGINE] yt_dlp module download fallback: {e}")
 
-    # Subprocess CLI path
-    cmd = _build_download_cmd(target, media_type, canonical_q, output_dir, direct)
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"Download timed out after {timeout}s."}
-    except FileNotFoundError:
-        return {"ok": False, "error": "yt-dlp is not installed on this machine."}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+    # Final ffmpeg fallback when extracting audio from a direct stream/media URL
+    if media_type == "music" and direct:
+        ff_res = _ffmpeg_extract_audio_url(target, output_dir, canonical_q, preset, referer=referer, timeout=min(timeout, 180))
+        if ff_res:
+            return ff_res
 
-    if proc.returncode != 0:
-        err_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
-        err_msg = err_lines[-1] if err_lines else f"yt-dlp exited with code {proc.returncode}"
-        return {"ok": False, "error": _trim(err_msg, 180)}
-
-    meta, filepath = _parse_download_stdout(proc.stdout)
-    if not filepath:
-        # Fallback: look up matching [id] file inside output_dir
-        item_id = meta.get("id")
-        if item_id:
-            for name in os.listdir(output_dir):
-                if f"[{item_id}]" in name and not name.endswith(".part"):
-                    cand = os.path.join(output_dir, name)
-                    if os.path.isfile(cand):
-                        filepath = cand
-                        break
-
-    if not filepath or not os.path.exists(filepath):
-        return {"ok": False, "error": "Download finished but output file was not found."}
-
-    size_bytes = os.path.getsize(filepath)
-    page_url = meta.get("webpage_url") or (target if direct else "")
-    source = detect_source_name(meta.get("extractor_key") or page_url)
-    return {
-        "ok": True,
-        "error": "",
-        "filepath": filepath,
-        "filename": os.path.basename(filepath),
-        "size_bytes": size_bytes,
-        "size_str": format_filesize(size_bytes),
-        "title": meta.get("title") or os.path.basename(filepath),
-        "uploader": meta.get("uploader") or meta.get("channel") or "Unknown",
-        "duration_str": format_duration(meta.get("duration")),
-        "url": page_url,
-        "source": source,
-        "quality": canonical_q,
-        "quality_label": preset["label"],
-    }
+    return {"ok": False, "error": _trim(last_err or "Download finished but output file was not found.", 180)}
 
 
 def _send_temp_card(token, channel_id, bot, title, lines, fallback_text):
-    tmp_name = f"_media_card_{uuid.uuid4().hex[:10]}.png"
-    tmp_path = os.path.join(BASE_DIR, tmp_name)
+    from .ascii_ui import send_ascii_animated, strip_emojis
     try:
-        card_path = generate_glass_card(title, lines, output_filename=tmp_name)
-        sent = send_image_to_discord(token, channel_id, card_path, content="")
-        if not sent and fallback_text:
-            bot.sendMessage(channel_id, fallback_text)
+        send_ascii_animated(token, channel_id, "media", title, lines, extra_text=fallback_text or "", bot=bot)
     except Exception as e:
-        print(f"[MEDIA ENGINE] Card send error: {e}")
+        print(f"[MEDIA ENGINE] Text send error: {e}")
         if fallback_text:
             try:
-                bot.sendMessage(channel_id, fallback_text)
+                from utils import send_text_to_discord
+                send_text_to_discord(token, channel_id, strip_emojis(fallback_text), bot=bot)
             except Exception:
                 pass
-    finally:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except Exception:
-            pass
 
 
 def start_download_job(bot, token, channel_id, items, media_type, quality, prefix):
@@ -1075,7 +1236,7 @@ def start_download_job(bot, token, channel_id, items, media_type, quality, prefi
     """
     is_music = media_type == "music"
     label = "MUSIC" if is_music else "VIDEO"
-    icon = "🎵" if is_music else "🎬"
+    icon = "[AUDIO]" if is_music else "[VIDEO]"
     canonical_q, preset = get_quality_preset(media_type, quality)
     count = len(items)
 
@@ -1097,9 +1258,10 @@ def start_download_job(bot, token, channel_id, items, media_type, quality, prefi
 
         for idx, item in enumerate(items, start=1):
             target = item["target"]
+            referer = item.get("referer") or ""
             _notify_media(status="DOWNLOADING", active_delta=1, last_title=_trim(item.get("title") or target, 60))
             try:
-                res = download_media(target, media_type=media_type, quality=canonical_q)
+                res = download_media(target, media_type=media_type, quality=canonical_q, referer=referer)
             except Exception as e:
                 res = {"ok": False, "error": str(e)}
 
@@ -1114,9 +1276,9 @@ def start_download_job(bot, token, channel_id, items, media_type, quality, prefi
                     f"Source: {detect_source_name(target)}",
                 ]
                 err_text = (
-                    f"❌ **{label.title()} download failed ({idx}/{count})**\n"
-                    f"• Target: `{_trim(target, 120)}`\n"
-                    f"• Reason: `{res['error']}`"
+                    f"[x] **{label.title()} download failed ({idx}/{count})**\n"
+                    f"- Target: `{_trim(target, 120)}`\n"
+                    f"- Reason: `{res['error']}`"
                 )
                 _send_temp_card(token, channel_id, bot, f"{label} DOWNLOAD FAILED", err_lines, err_text)
                 continue
@@ -1126,24 +1288,60 @@ def start_download_job(bot, token, channel_id, items, media_type, quality, prefi
             _notify_media(status="IDLE", active_delta=-1, last_title=_trim(res["title"], 60))
             uploaded = False
             upload_note = ""
+            dl_url = res.get("download_url") or build_media_download_url(media_type, res["filename"])
+            upload_path = res["filepath"]
+            upload_name = res["filename"]
+            temp_fit = None
 
-            if res["size_bytes"] <= MAX_DISCORD_UPLOAD_BYTES:
-                caption = (
-                    f"{icon} **{res['title']}**\n"
-                    f"Source: `{res['source']}` | Quality: `{res['quality']}` | "
-                    f"Duration: `{res['duration_str']}` | Size: `{res['size_str']}`"
-                )
-                ok, status_code, err_msg = send_file_to_discord(
-                    token, channel_id, res["filepath"], content=caption, filename=res["filename"]
-                )
-                if ok:
-                    uploaded = True
-                elif status_code == 413:
-                    upload_note = "File exceeds Discord upload limit; saved locally."
+            if res["size_bytes"] > DISCORD_SAFE_UPLOAD_BYTES and is_music:
+                compressed = compress_audio_for_discord(res["filepath"], target_bytes=DISCORD_SAFE_UPLOAD_BYTES)
+                if compressed:
+                    temp_fit = compressed
+                    upload_path = compressed
+                    upload_name = os.path.basename(compressed)
+
+            try:
+                actual_size_str = format_filesize(os.path.getsize(upload_path))
+                if os.path.getsize(upload_path) <= MAX_DISCORD_UPLOAD_BYTES:
+                    caption = (
+                        f"{icon} **{res['title']}**\n"
+                        f"Source: `{res['source']}` | Quality: `{res['quality']}` | "
+                        f"Duration: `{res['duration_str']}` | Size: `{actual_size_str}`"
+                    )
+                    if dl_url.startswith("http"):
+                        caption += f"\nDownload: {dl_url}"
+                    ok, status_code, err_msg = send_file_to_discord(
+                        token, channel_id, upload_path, content=caption, filename=upload_name
+                    )
+                    if not ok and status_code == 413 and is_music and temp_fit is None:
+                        compressed = compress_audio_for_discord(res["filepath"], target_bytes=8_000_000)
+                        if compressed:
+                            temp_fit = compressed
+                            fit_size_str = format_filesize(os.path.getsize(compressed))
+                            retry_caption = (
+                                f"{icon} **{res['title']}**\n"
+                                f"Source: `{res['source']}` | Quality: `{res['quality']}` | "
+                                f"Duration: `{res['duration_str']}` | Size: `{fit_size_str}`"
+                            )
+                            if dl_url.startswith("http"):
+                                retry_caption += f"\nDownload: {dl_url}"
+                            ok, status_code, err_msg = send_file_to_discord(
+                                token, channel_id, compressed, content=retry_caption, filename=os.path.basename(compressed)
+                            )
+                    if ok:
+                        uploaded = True
+                    elif status_code == 413:
+                        upload_note = "Exceeds Discord server upload limit; use Web Download link."
+                    else:
+                        upload_note = f"Upload failed (HTTP {status_code}); use Web Download link."
                 else:
-                    upload_note = f"Upload failed (HTTP {status_code}); saved locally."
-            else:
-                upload_note = f"File ({res['size_str']}) exceeds Discord upload limit; saved locally."
+                    upload_note = f"File ({res['size_str']}) exceeds Discord upload limit; use Web Download link."
+            finally:
+                if temp_fit and os.path.exists(temp_fit):
+                    try:
+                        os.remove(temp_fit)
+                    except OSError:
+                        pass
 
             if not uploaded:
                 done_lines = [
@@ -1153,20 +1351,19 @@ def start_download_job(bot, token, channel_id, items, media_type, quality, prefi
                     f"Quality: {res['quality'].upper()} ({res['quality_label']})",
                     "──────────────────────────────────────────",
                     f"Saved: {_trim(res['filename'], 46)}",
-                    f"Dir: downloads/{media_type}/",
                     upload_note,
                 ]
                 done_text = (
-                    f"✅ **{label.title()} Downloaded ({idx}/{count})**\n"
-                    f"• **Title:** {res['title']}\n"
-                    f"• **Source:** `{res['source']}` | **Artist/Channel:** `{res['uploader']}`\n"
-                    f"• **Duration:** `{res['duration_str']}` | **Size:** `{res['size_str']}`\n"
-                    f"• **Quality:** `{res['quality']}` ({res['quality_label']})\n"
-                    f"• **Saved Path:** `{res['filepath']}`\n"
-                    f"• ℹ️ {upload_note}"
+                    f"[+] **{label.title()} Downloaded ({idx}/{count})**\n"
+                    f"- **Title:** {res['title']}\n"
+                    f"- **Source:** `{res['source']}` | **Artist/Channel:** `{res['uploader']}`\n"
+                    f"- **Duration:** `{res['duration_str']}` | **Size:** `{res['size_str']}`\n"
+                    f"- **Quality:** `{res['quality']}` ({res['quality_label']})\n"
+                    + (f"- **Web Download:** {dl_url}\n" if dl_url.startswith("http") else f"- **Saved File:** `downloads/{media_type}/{res['filename']}` (Download in Web Vault Studio)\n")
+                    + f"- [i] {upload_note}"
                 )
                 if res["url"]:
-                    done_text += f"\n• **Link:** {res['url']}"
+                    done_text += f"\n• **Source Link:** {res['url']}"
                 _send_temp_card(token, channel_id, bot, f"{label} DOWNLOADED", done_lines, done_text)
 
         if count > 1:
@@ -1179,7 +1376,7 @@ def start_download_job(bot, token, channel_id, items, media_type, quality, prefi
                 f"Folder: downloads/{media_type}/",
             ]
             sum_text = (
-                f"📦 **{label.title()} batch finished:** "
+                f"[BOX] **{label.title()} batch finished:** "
                 f"`{succeeded}` succeeded, `{failed}` failed. "
                 f"Saved to `downloads/{media_type}/`."
             )
