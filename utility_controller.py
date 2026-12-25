@@ -1,7 +1,7 @@
 import os
 import time
 from dotenv import load_dotenv
-from utils import is_authorized, read_config, send_image_to_discord, write_config
+from utils import is_authorized, normalize_token, read_config, safe_session_user, send_image_to_discord, send_text_to_discord, write_config
 from image_renderer import generate_glass_card
 
 load_dotenv()
@@ -58,10 +58,25 @@ from commands.utility_commands import record_deleted_message, AUTOREPLY_DATA
 
 RECENT_MESSAGES_CACHE = {} # message_id -> {author_name, author_id, channel_id, content}
 
+def _extract_gateway_msg(resp):
+    """Safely extracts Discord event dict even when discum's Types.msgTypes lacks newer message types."""
+    try:
+        parsed = resp.parsed.auto()
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    raw = getattr(resp, "raw", None)
+    if isinstance(raw, dict):
+        d = raw.get("d")
+        if isinstance(d, dict):
+            return dict(d)
+    return {}
+
 def on_message_delete(resp, bot, token):
     if resp.event.message_deleted:
         try:
-            msg_data = resp.parsed.auto()
+            msg_data = _extract_gateway_msg(resp)
             msg_id = msg_data.get("id")
             channel_id = msg_data.get("channel_id")
 
@@ -86,14 +101,19 @@ def on_message_delete(resp, bot, token):
 
 def on_message(resp, bot, token):
     if resp.event.message:
-        msg = resp.parsed.auto()
-        author = msg.get("author", {})
-        author_id = author.get("id")
+        msg = _extract_gateway_msg(resp)
+        if not msg:
+            return
+        token = normalize_token(token or "")
+        author = msg.get("author") or {}
+        author_id = str(author.get("id") or "")
         author_name = author.get("username", "Unknown")
         channel_id = msg.get("channel_id")
         guild_id = msg.get("guild_id")
-        content = msg.get("content", "").strip()
+        content = str(msg.get("content") or "").strip()
         msg_id = msg.get("id")
+        bot_user = safe_session_user(getattr(bot, "gateway", None))
+        bot_id = str(bot_user.get("id") or "")
 
         if msg_id and content:
             RECENT_MESSAGES_CACHE[msg_id] = {
@@ -108,10 +128,9 @@ def on_message(resp, bot, token):
         config = read_config()
         if config.get("afk_enabled", "false") == "true" and not guild_id:
             try:
-                bot_id = bot.gateway.session.user.get('id')
                 if bot_id and author_id != bot_id:
-                    token1 = config.get("token", "")
-                    token2 = config.get("token2", "")
+                    token1 = normalize_token(config.get("token", ""))
+                    token2 = normalize_token(config.get("token2", ""))
                     afk_msg = ""
                     if token == token1: afk_msg = config.get("afk_msg1") or config.get("afk_msg", "")
                     elif token == token2: afk_msg = config.get("afk_msg2") or config.get("afk_msg", "")
@@ -123,22 +142,21 @@ def on_message(resp, bot, token):
                             AFK_COOLDOWNS = {}
                         last_afk = AFK_COOLDOWNS.get(author_id, 0)
                         if time.time() - last_afk > 300:
-                            bot.sendMessage(channel_id, afk_msg)
+                            send_text_to_discord(token, channel_id, afk_msg, bot=bot)
                             AFK_COOLDOWNS[author_id] = time.time()
                             from web_server import add_log
                             add_log(f"[{bot_id[:5]}...] AFK auto-responded to DM from {author_name}")
             except Exception: pass
         
         state = get_node_state(token)
-        prefix = state.get("prefix", ".")
+        prefix = state.get("prefix", ".") or "."
 
         if not content.startswith(prefix):
             # Notify plug-and-play cog hooks on regular messages
             get_cog_manager().emit_hook("on_message", msg, bot, token)
             # Check AutoReply Triggers + Supabase-synced custom_phrases
             try:
-                bot_id = bot.gateway.session.user.get('id')
-                if author_id != bot_id:
+                if not bot_id or author_id != bot_id:
                     content_lower = content.lower()
                     replied = False
                     # 1. Supabase-backed custom phrases from config
@@ -151,7 +169,7 @@ def on_message(resp, bot, token):
                                 trig = str(item.get("phrase") or "").strip().lower()
                                 reply_text = str(item.get("reply") or "").strip()
                                 if trig and reply_text and trig in content_lower:
-                                    bot.sendMessage(channel_id, reply_text)
+                                    send_text_to_discord(token, channel_id, reply_text, bot=bot)
                                     from web_server import add_log
                                     add_log(f"Custom phrase triggered for '{trig}' in channel {channel_id}")
                                     replied = True
@@ -161,7 +179,7 @@ def on_message(resp, bot, token):
                         triggers = AUTOREPLY_DATA.get("triggers", {})
                         for trig, reply_text in triggers.items():
                             if trig in content_lower:
-                                bot.sendMessage(channel_id, reply_text)
+                                send_text_to_discord(token, channel_id, reply_text, bot=bot)
                                 from web_server import add_log
                                 add_log(f"AutoReply triggered for '{trig}' in channel {channel_id}")
                                 break
@@ -169,7 +187,7 @@ def on_message(resp, bot, token):
                 pass
             return
 
-        if not is_authorized(author_id, token):
+        if not is_authorized(author_id, token, self_id=bot_id):
             return
 
         from web_server import add_log, record_command_event
@@ -196,6 +214,10 @@ def on_message(resp, bot, token):
             add_log(f"CMD ERROR '{content}': {cmd_err}")
 
 def setup(bot, token=None):
+    try:
+        get_cog_manager().bootstrap()
+    except Exception as e:
+        print(f"[{PROJECT_NAME}] Cog bootstrap notice: {e}")
     bot.gateway.command({"function": lambda resp: on_message(resp, bot, token), "name": "MESSAGE_CREATE"})
     bot.gateway.command({"function": lambda resp: on_message_delete(resp, bot, token), "name": "MESSAGE_DELETE"})
 

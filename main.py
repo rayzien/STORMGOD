@@ -3,6 +3,7 @@ import os
 import time
 import sys
 import subprocess
+import uuid
 from dotenv import load_dotenv
 
 if os.name == "nt":
@@ -35,6 +36,323 @@ if DEPENDENCIES_INSTALLED:
     import spawner
     import interaction_handler
     import web_server
+from utils import is_token_key, normalize_token, patch_discum_types, safe_session_user
+
+DEFAULT_DISCORD_BUILD_NUM = 336734
+
+
+def create_discum_client(token):
+    """Instantiate discum.Client without blocking startup on broken discord.com JS scraping."""
+    raw_build = (os.getenv("DISCORD_BUILD_NUM") or "").strip()
+    build_num = int(raw_build) if raw_build.isdigit() else DEFAULT_DISCORD_BUILD_NUM
+    return discum.Client(token=token, build_num=build_num, log=False)
+
+
+def desired_tokens_from_config(config):
+    """Returns {slot_id: raw_user_token} for enabled account slots in config without collisions."""
+    slots = {}
+    seen_tokens = set()
+    ordered_keys = sorted(
+        (k for k in (config or {}) if is_token_key(k)),
+        key=lambda k: (0 if k == "token" else 1, int(k[5:]) if k[5:].isdigit() else 999, k),
+    )
+    for k in ordered_keys:
+        val = normalize_token(config.get(k) if isinstance(config.get(k), str) else "")
+        if not val or val == "YOUR_TOKEN_HERE" or val in seen_tokens:
+            continue
+        suffix = k[len("token"):]
+        status_key = "token_status" + suffix
+        if str(config.get(status_key, "enabled")).strip().lower() != "enabled":
+            continue
+        if suffix == "":
+            preferred = 1
+        elif suffix.isdigit():
+            preferred = max(1, int(suffix))
+        else:
+            preferred = 1
+        slot_id = preferred
+        while slot_id in slots:
+            slot_id += 1
+        slots[slot_id] = val
+        seen_tokens.add(val)
+    return slots
+
+
+class TokenRuntimeManager:
+    """Reconciles live Discord gateway worker threads with config changes."""
+
+    def __init__(self, runner, on_status_change=None):
+        self._runner = runner
+        self._on_status_change = on_status_change
+        self._lock = threading.RLock()
+        self._slots = {}  # slot_id -> {"token": str, "stop_event": Event, "gateway": obj|None, "auth_failed": bool, "retry_after": float, "failures": int}
+        self._configured_count = 0
+        self._op8_lock = threading.RLock()
+        self._op8_waiters = {}  # nonce -> {"event": Event, "guild_id": str, "members": list}
+        self._op8_last = {}  # (tok, gid, q_low) -> timestamp
+
+    def configured_count(self):
+        with self._lock:
+            return self._configured_count
+
+    def set_gateway(self, slot_id, token, gateway, op8_listener=False):
+        should_close = False
+        with self._lock:
+            entry = self._slots.get(slot_id)
+            if entry and entry["token"] == token and not entry["stop_event"].is_set():
+                entry["gateway"] = gateway
+                entry["op8_listener"] = bool(op8_listener)
+            else:
+                should_close = gateway is not None
+        if should_close:
+            try:
+                gateway.close()
+            except Exception:
+                pass
+
+    def update_presence(self, token, status=None, custom_text=None, emoji=None):
+        """Broadcasts OP 3 PRESENCE_UPDATE on any active gateway matching token."""
+        tok = normalize_token(token)
+        if not tok or not status:
+            return False
+        updated = False
+        with self._lock:
+            entries = [
+                e for e in self._slots.values()
+                if e["token"] == tok and not e["stop_event"].is_set() and e.get("gateway") is not None
+            ]
+        for entry in entries:
+            gw = entry["gateway"]
+            try:
+                activities = []
+                if custom_text:
+                    act = {"name": "Custom Status", "type": 4, "state": str(custom_text)}
+                    if emoji:
+                        act["emoji"] = {"name": str(emoji)}
+                    activities.append(act)
+                payload_status = str(status).strip().lower()
+                gw.send({
+                    "op": 3,
+                    "d": {
+                        "since": 0,
+                        "activities": activities,
+                        "status": payload_status,
+                        "afk": payload_status == "idle",
+                    },
+                })
+                updated = True
+            except Exception:
+                pass
+        return updated
+
+    @staticmethod
+    def _safe_session_guilds(gw):
+        sess = getattr(gw, "session", None)
+        if sess is None:
+            return {}
+        sr = getattr(sess, "settings_ready", None)
+        if isinstance(sr, dict) and isinstance(sr.get("guilds"), dict):
+            return sr["guilds"]
+        try:
+            g = getattr(sess, "guilds", None)
+            return g if isinstance(g, dict) else {}
+        except KeyError:
+            return {}
+
+    def ingest_guild_members_chunk(self, chunk_data):
+        """Stores GUILD_MEMBERS_CHUNK members in session cache and wakes any waiting OP 8 query."""
+        if not isinstance(chunk_data, dict):
+            return
+        gid = str(chunk_data.get("guild_id") or "")
+        members = chunk_data.get("members") or []
+        nonce = chunk_data.get("nonce")
+
+        if gid and members:
+            with self._lock:
+                gws = [e.get("gateway") for e in self._slots.values() if e.get("gateway") is not None]
+            for gw in gws:
+                sg = self._safe_session_guilds(gw)
+                g_obj = sg.get(gid)
+                if isinstance(g_obj, dict):
+                    md = g_obj.setdefault("members", {})
+                    for m in members:
+                        if not isinstance(m, dict):
+                            continue
+                        user = m.get("user") or {}
+                        uid = str(user.get("id") or "")
+                        if uid:
+                            md[uid] = {"user": user, "nick": m.get("nick") or ""}
+
+        if nonce:
+            with self._op8_lock:
+                waiter = self._op8_waiters.get(nonce)
+                if waiter is not None:
+                    waiter["members"].extend(m for m in members if isinstance(m, dict))
+                    idx = int(chunk_data.get("chunk_index", 0) or 0)
+                    cnt = int(chunk_data.get("chunk_count", 1) or 1)
+                    if idx + 1 >= cnt:
+                        waiter["event"].set()
+
+    def search_guild_members(self, token, guild_ids, query):
+        """Reads cached gateway members and, when targeting ONE guild, performs a single gentle OP 8 query."""
+        tok = normalize_token(token)
+        q_low = str(query or "").strip().lower()
+        if not tok or not q_low:
+            return []
+        with self._lock:
+            entries = [
+                e for e in self._slots.values()
+                if e["token"] == tok and not e["stop_event"].is_set() and e.get("gateway") is not None
+            ]
+        if not entries:
+            return []
+
+        entry0 = entries[0]
+        gw = entry0["gateway"]
+        has_op8_listener = bool(entry0.get("op8_listener")) or bool(getattr(gw, "_stormgod_op8_listener", False))
+        hits = []
+        target_ids = list(guild_ids or [])
+        session_guilds = self._safe_session_guilds(gw)
+
+        op8_members = []
+        # Trigger ONE OP 8 query only when targeting a single guild (never bursts across multiple guilds)
+        if len(target_ids) == 1:
+            gid_only = str(target_ids[0])
+            is_connected = getattr(gw, "connected", False)
+            is_ready = getattr(gw, "READY", True)
+            if is_connected and is_ready:
+                now = time.time()
+                cache_k = (tok, gid_only, q_low)
+                with self._op8_lock:
+                    last_ts = self._op8_last.get(cache_k, 0.0)
+                    should_send = (now - last_ts) >= 10.0
+                    if should_send:
+                        self._op8_last[cache_k] = now
+                        nonce = uuid.uuid4().hex[:16]
+                        waiter = {"event": threading.Event(), "guild_id": gid_only, "members": []}
+                        self._op8_waiters[nonce] = waiter
+                    else:
+                        nonce = None
+                        waiter = None
+                if should_send and nonce:
+                    try:
+                        gw.request.searchGuildMembers(gid_only, query=query, limit=25, presences=False, user_ids=None, nonce=nonce)
+                        if has_op8_listener or waiter["event"].is_set():
+                            waiter["event"].wait(timeout=2.2)
+                        with self._op8_lock:
+                            op8_members = list(waiter["members"])
+                    except Exception:
+                        pass
+                    finally:
+                        with self._op8_lock:
+                            self._op8_waiters.pop(nonce, None)
+
+        for gid in target_ids:
+            gid_str = str(gid)
+            g_obj = session_guilds.get(gid_str) or {}
+            g_name = g_obj.get("name") or gid_str
+            members_dict = g_obj.get("members") or {}
+            matched_by_uid = {}
+
+            def _add_if_match(mdata, uid_hint=""):
+                if not isinstance(mdata, dict):
+                    return
+                user = mdata.get("user") if isinstance(mdata.get("user"), dict) else {}
+                u_id = str(user.get("id") or uid_hint)
+                if not u_id:
+                    return
+                u_name = str(user.get("username") or "").lower()
+                g_name_u = str(user.get("global_name") or "").lower()
+                nick = str(mdata.get("nick") or "").lower()
+                if any(q_low in f for f in (u_id, u_name, g_name_u, nick) if f):
+                    matched_by_uid[u_id] = {
+                        "user": user or {"id": u_id, "username": mdata.get("username", "unknown"), "global_name": mdata.get("global_name", ""), "avatar": mdata.get("avatar")},
+                        "nick": mdata.get("nick") or "",
+                    }
+
+            for uid, mdata in members_dict.items():
+                _add_if_match(mdata, uid_hint=uid)
+            if len(target_ids) == 1 and gid_str == str(target_ids[0]):
+                for mdata in op8_members:
+                    _add_if_match(mdata)
+
+            if matched_by_uid:
+                hits.append((gid_str, g_name, list(matched_by_uid.values())))
+        return hits
+
+    def _stop_slot_locked(self, slot_id):
+        entry = self._slots.pop(slot_id, None)
+        if not entry:
+            return
+        entry["stop_event"].set()
+        gw = entry.get("gateway")
+        if gw is not None:
+            try:
+                gw.close()
+            except Exception:
+                pass
+
+    def _launch_slot_locked(self, slot_id, token, failures=0):
+        stop_ev = threading.Event()
+        entry = {
+            "token": token,
+            "stop_event": stop_ev,
+            "gateway": None,
+            "op8_listener": False,
+            "auth_failed": False,
+            "done": False,
+            "failures": failures,
+            "retry_after": 0.0,
+        }
+        self._slots[slot_id] = entry
+
+        def _worker():
+            auth_failed = False
+            try:
+                _, auth_failed = self._runner(token, slot_id, stop_ev)
+            except Exception:
+                auth_failed = False
+            finally:
+                stop_ev.set()
+                with self._lock:
+                    cur = self._slots.get(slot_id)
+                    if cur is entry:
+                        cur["auth_failed"] = bool(auth_failed)
+                        cur["done"] = True
+                        if not auth_failed:
+                            cur["failures"] = failures + 1
+                            cur["retry_after"] = time.time() + min(30.0, 2.0 ** min(cur["failures"], 5))
+                if self._on_status_change:
+                    self._on_status_change(self.configured_count())
+
+        t = threading.Thread(target=_worker, daemon=True)
+        entry["thread"] = t
+        t.start()
+
+    def reconcile(self, config):
+        desired = desired_tokens_from_config(config)
+        now = time.time()
+        with self._lock:
+            self._configured_count = len(desired)
+            for slot_id in list(self._slots.keys()):
+                cur = self._slots[slot_id]
+                want_tok = desired.get(slot_id)
+                if want_tok != cur["token"]:
+                    self._stop_slot_locked(slot_id)
+
+            for slot_id, tok in desired.items():
+                cur = self._slots.get(slot_id)
+                if cur is None:
+                    self._launch_slot_locked(slot_id, tok)
+                elif cur["done"] and not cur["auth_failed"] and now >= cur.get("retry_after", 0.0):
+                    failures = cur.get("failures", 0)
+                    self._launch_slot_locked(slot_id, tok, failures=failures)
+
+    def stop_all(self):
+        with self._lock:
+            for slot_id in list(self._slots.keys()):
+                self._stop_slot_locked(slot_id)
+            self._configured_count = 0
 
 def run_supervisor():
     print(r"""
@@ -50,9 +368,13 @@ def run_supervisor():
 
     print(f"[{PROJECT_NAME}] SUPERVISOR MODE: Watchdog is actively monitoring files for seamless updates.")
     
-    if not WATCHDOG_INSTALLED:
-        print("[!] Watchdog not installed. Please run: pip install watchdog")
-        sys.exit(1)
+    if not WATCHDOG_INSTALLED or os.environ.get("DOCKER") == "1" or os.environ.get("RENDER") == "true" or "PORT" in os.environ:
+        if not WATCHDOG_INSTALLED:
+            print(f"[{PROJECT_NAME}] Watchdog not installed — running direct worker mode.")
+        else:
+            print(f"[{PROJECT_NAME}] Cloud/Docker container detected — running direct single-process worker.")
+        main_worker()
+        return
 
     class Reloader(FileSystemEventHandler):
         def __init__(self):
@@ -112,24 +434,43 @@ def main_worker():
         print("[!] Please run: pip install -r requirements.txt")
         sys.exit(1)
 
-    account_lock = threading.Lock()
-    connected_accounts = {}  # slot_id -> {"id": ..., "username": ..., "status": "online"}
+    patch_discum_types()
 
-    def _publish_accounts(configured_count):
+    account_lock = threading.Lock()
+    connected_accounts = {}  # slot_id -> (stop_event, info_dict)
+    wake_event = threading.Event()
+    manager_ref = [None]
+
+    def _publish_accounts(configured_count=None):
+        if configured_count is None:
+            mgr = manager_ref[0]
+            configured_count = mgr.configured_count() if mgr else 0
         with account_lock:
-            online_list = list(connected_accounts.values())
+            online_list = [item[1] for item in connected_accounts.values()]
         web_server.set_accounts_status(len(online_list), configured_count, online_list)
 
-    def start_instance(token, slot_id):
+    def start_instance(token, slot_id, stop_event):
+        bot = None
+        auth_failed = False
         try:
-            web_server.add_log(f"Booting node #{slot_id}: {token[:10]}...")
-            bot = discum.Client(token=token, log=False)
+            web_server.add_log(f"Booting node #{slot_id}...")
+            bot = create_discum_client(token)
+            if stop_event.is_set():
+                return None, False
+
+            def _on_guild_members_chunk(resp):
+                if resp.event.guild_members_chunk and manager_ref[0] is not None:
+                    d = (getattr(resp, "raw", None) or {}).get("d")
+                    if isinstance(d, dict):
+                        manager_ref[0].ingest_guild_members_chunk(d)
 
             def _on_ready(resp):
                 if resp.event.ready_supplemental or resp.event.ready:
                     try:
-                        user = bot.gateway.session.user or {}
+                        user = safe_session_user(bot.gateway)
                         uid = str(user.get("id", ""))
+                        if not uid:
+                            return
                         av = user.get("avatar")
                         if uid and av:
                             ext = "gif" if str(av).startswith("a_") else "png"
@@ -154,80 +495,127 @@ def main_worker():
                             "status": "online",
                         }
                     with account_lock:
-                        connected_accounts[slot_id] = info
-                    _publish_accounts(len(tokens_to_boot))
+                        if stop_event.is_set():
+                            return
+                        connected_accounts[slot_id] = (stop_event, info)
+                    _publish_accounts()
                     web_server.add_log(f"Node #{slot_id} CONNECTED as {info['username']}.")
 
             bot.gateway.command({"function": _on_ready, "name": "READY"})
+            bot.gateway.command({"function": _on_guild_members_chunk, "name": "GUILD_MEMBERS_CHUNK"})
+            if manager_ref[0] is not None:
+                manager_ref[0].set_gateway(slot_id, token, bot.gateway, op8_listener=True)
 
+            if stop_event.is_set():
+                return getattr(bot, "gateway", None), False
             interaction_handler.set_bot(bot)
             utility_controller.setup(bot, token)
-            spawner.setup(bot, token)
+            spawner.setup(bot, token, stop_event=stop_event)
 
             web_server.add_log(f"Node #{slot_id} awaiting Discord READY...")
-            bot.gateway.run()
+            while not stop_event.is_set():
+                bot.gateway._last_close_event = None
+                try:
+                    bot.gateway.run(auto_reconnect=False)
+                except Exception as gw_err:
+                    if not stop_event.is_set():
+                        web_server.add_log(f"Node #{slot_id} gateway notice: {gw_err}")
+
+                close_event = getattr(bot.gateway, "_last_close_event", None) or {}
+                if close_event.get("code") == 4004:
+                    reason = close_event.get("reason") or "Authentication failed."
+                    web_server.add_log(
+                        f"Node #{slot_id} rejected by Discord (4004: {reason}). Update with an active user token."
+                    )
+                    auth_failed = True
+                    break
+
+                with account_lock:
+                    cur = connected_accounts.get(slot_id)
+                    if cur and cur[0] is stop_event:
+                        connected_accounts.pop(slot_id, None)
+                _publish_accounts()
+
+                if stop_event.is_set():
+                    break
+                bot.gateway.resetSession()
+                stop_event.wait(5.0)
         except Exception as e:
             web_server.add_log(f"NODE CRASHED (#{slot_id}): {e}")
         finally:
+            stop_event.set()
             with account_lock:
-                connected_accounts.pop(slot_id, None)
-            _publish_accounts(len(tokens_to_boot))
+                cur = connected_accounts.get(slot_id)
+                if cur and cur[0] is stop_event:
+                    connected_accounts.pop(slot_id, None)
+            _publish_accounts()
+        return getattr(bot, "gateway", None), auth_failed
+
+    import signal
+    shutdown_event = threading.Event()
+
+    # Ensure writable runtime directories exist even on fresh Docker/Render containers
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    for rel_dir in ("data", "downloads", "messages"):
+        os.makedirs(os.path.join(root_dir, rel_dir), exist_ok=True)
 
     # 1. Start Dashboard
     is_cloud = os.environ.get("RENDER") == "true" or os.environ.get("DOCKER") == "1" or "PORT" in os.environ
-    http_port = int(os.environ.get("PORT", 8085))
-    web_server.start_server(http_port=http_port, ws_port=8086, open_browser=not is_cloud)
+    http_port = int(os.environ.get("PORT") or 8085)
+    ws_port_env = (os.environ.get("WS_PORT") or "").strip()
+    ws_port = int(ws_port_env) if ws_port_env else (0 if os.environ.get("RENDER") == "true" else 8086)
+    web_server.start_server(http_port=http_port, ws_port=ws_port, open_browser=not is_cloud)
 
-    # 2. Read Configuration
-    config = web_server.read_config()
-    print(f"[{PROJECT_NAME}] [CONFIG SYNCED] Successfully read configuration from config.txt")
+    # 2. Read Configuration & Reconcile Live User Token Slots
+    manager = TokenRuntimeManager(runner=start_instance, on_status_change=_publish_accounts)
+    manager_ref[0] = manager
+    web_server.set_config_change_callback(lambda _cfg: wake_event.set())
+    web_server.set_presence_update_callback(manager.update_presence)
+    web_server.set_gateway_search_callback(manager.search_guild_members)
 
-    # 3. Boot the bots dynamically
-    tokens_to_boot = []
-    for k, v in config.items():
-        if k.startswith("token") and not k.startswith("token_status") and isinstance(v, str):
-            val = v.strip()
-            if val and val != "YOUR_TOKEN_HERE" and val not in tokens_to_boot:
-                status_key = "token_status" + k[len("token"):]
-                if config.get(status_key, "enabled") == "enabled":
-                    tokens_to_boot.append(val)
+    def _handle_sig(_signum, _frame):
+        shutdown_event.set()
+        wake_event.set()
 
-    _publish_accounts(len(tokens_to_boot))
-
-    if not tokens_to_boot:
-        web_server.add_log("No valid token configured or all accounts are on HOLD! Open the dashboard Settings tab to set your tokens.")
-        wait_printed = False
-        while True:
-            if not wait_printed:
-                print(f"[{PROJECT_NAME}] Waiting for token to be configured in config.txt...")
-                wait_printed = True
+    for _sig_name in ("SIGTERM", "SIGINT"):
+        if hasattr(signal, _sig_name):
             try:
-                config = web_server.read_config()
-                for k, v in config.items():
-                    if k.startswith("token") and not k.startswith("token_status") and isinstance(v, str):
-                        val = v.strip()
-                        if val and val != "YOUR_TOKEN_HERE" and val not in tokens_to_boot:
-                            status_key = "token_status" + k[len("token"):]
-                            if config.get(status_key, "enabled") == "enabled":
-                                tokens_to_boot.append(val)
-                if tokens_to_boot:
-                    _publish_accounts(len(tokens_to_boot))
-                    break
-                time.sleep(3)
-            except KeyboardInterrupt:
-                return
+                signal.signal(getattr(signal, _sig_name), _handle_sig)
+            except Exception:
+                pass
 
-    web_server.add_log(f"Detected {len(tokens_to_boot)} token account(s). Launching STORMGOD engine instances...")
-    web_server.add_log("⭐ Support STORMGOD development! Check the Premium tab.")
-    for idx, tok in enumerate(tokens_to_boot, start=1):
-        web_server.add_log(f"Launching bot instance #{idx}...")
-        threading.Thread(target=start_instance, args=(tok, idx), daemon=True).start()
-    
+    config = web_server.read_config()
+    cfg_source = "config.txt" if os.path.exists(os.path.join(root_dir, "config.txt")) else "env/cloud"
+    print(f"[{PROJECT_NAME}] [CONFIG SYNCED] Loaded configuration ({cfg_source})")
+
+    desired = desired_tokens_from_config(config)
+    _publish_accounts(len(desired))
+    if not desired:
+        web_server.add_log("No valid token configured or all accounts are on HOLD! Open the dashboard Profiles/Settings tab to set your user token.")
+        print(f"[{PROJECT_NAME}] Waiting for user token to be configured in config.txt or Web UI...")
+    else:
+        web_server.add_log(f"Detected {len(desired)} token account(s). Launching STORMGOD engine instances...")
+        web_server.add_log("⭐ Support STORMGOD development! Check the Premium tab.")
+
+    manager.reconcile(config)
+
     try:
-        while True:
-            time.sleep(1)
+        while not shutdown_event.is_set():
+            wake_event.wait(2.0)
+            if shutdown_event.is_set():
+                break
+            wake_event.clear()
+            latest_cfg = web_server.read_config()
+            manager.reconcile(latest_cfg)
+            _publish_accounts(manager.configured_count())
     except KeyboardInterrupt:
-        sys.exit(0)
+        pass
+    finally:
+        web_server.set_gateway_search_callback(None)
+        web_server.set_presence_update_callback(None)
+        manager.stop_all()
+        if shutdown_event.is_set():
+            sys.exit(0)
 
 if __name__ == "__main__":
     if os.environ.get("DARK_WORKER") == "1":

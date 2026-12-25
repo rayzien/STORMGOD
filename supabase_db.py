@@ -66,11 +66,14 @@ def _load_env_file():
         pass
 
 
-def get_env_discord_token():
-    """Returns DISCORD_TOKEN (or TOKEN) from .env/environment if set."""
+def get_env_discord_token(slot=1):
+    """Returns DISCORD_TOKEN / TOKEN (or DISCORD_TOKEN2 / TOKEN2 for slot=2) from .env/environment if set."""
     _load_env_file()
-    val = os.getenv("DISCORD_TOKEN") or os.getenv("TOKEN") or ""
-    val = val.strip()
+    if int(slot) == 2:
+        val = os.getenv("DISCORD_TOKEN2") or os.getenv("TOKEN2") or ""
+    else:
+        val = os.getenv("DISCORD_TOKEN") or os.getenv("TOKEN") or ""
+    val = val.strip().strip('"').strip("'")
     if val == "YOUR_TOKEN_HERE":
         return ""
     return val

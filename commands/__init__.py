@@ -2,7 +2,8 @@
 commands/__init__.py — Central Command Router & Dispatcher for STORM GOD
 """
 import os
-from utils import send_image_to_discord
+import uuid
+from utils import send_image_to_discord, send_text_to_discord
 from image_renderer import generate_glass_card, generate_help_card
 
 from .help_command import get_help_manifest, handle_unknown_command
@@ -265,24 +266,26 @@ def execute(content, prefix, state, token, channel_id, author_id, author_name, b
         return
 
     if lines and card_title:
+        tmp_name = os.path.join("downloads", f".card_{uuid.uuid4().hex[:10]}.png")
+        file_path = None
         try:
             # Use specialized help renderer for help commands
             if card_title in ["STORM GOD HELP CENTER"] or "COMMAND CENTER" in (card_title or ""):
-                file_path = generate_help_card(card_title, lines)
+                file_path = generate_help_card(card_title, lines, output_filename=tmp_name)
             else:
-                file_path = generate_glass_card(card_title, lines)
+                file_path = generate_glass_card(card_title, lines, output_filename=tmp_name)
             sent = send_image_to_discord(token, channel_id, file_path, content="", components=components, auto_delete_delay=auto_delete_delay)
             if not sent and text_msg:
-                bot.sendMessage(channel_id, text_msg)
+                send_text_to_discord(token, channel_id, text_msg, bot=bot)
         except Exception as e:
             print(f"[STORMGOD COMMANDS] Execution error: {e}")
             if text_msg:
+                send_text_to_discord(token, channel_id, text_msg, bot=bot)
+        finally:
+            if file_path and os.path.exists(file_path):
                 try:
-                    bot.sendMessage(channel_id, text_msg)
-                except Exception:
+                    os.remove(file_path)
+                except OSError:
                     pass
     elif text_msg:
-        try:
-            bot.sendMessage(channel_id, text_msg)
-        except Exception as e:
-            print(f"[STORMGOD COMMANDS] Text send error: {e}")
+        send_text_to_discord(token, channel_id, text_msg, bot=bot)

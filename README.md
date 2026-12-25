@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/app_icon.png" alt="Project Storm God App Icon" width="140" />
+
 # ⚡ PROJECT STORM GOD v4.0.0
 
 **The Ultimate Discord Utility, Automation, and Media Manager Framework**
@@ -9,6 +11,8 @@
 [![Developed By](https://img.shields.io/badge/Developer-rayzien-00F3FF.svg?style=for-the-badge&logo=github)](https://github.com/rayzien)
 
 *A lightweight but incredibly powerful Discord automation framework featuring a responsive Web UI Dashboard, Nitro-bypass emoji and sticker managers, YT-DLP music streaming, and real-time active listeners.*
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/rayzien/STORMGOD)
 
 </div>
 
@@ -73,7 +77,7 @@ Project Storm God is a highly advanced **Discord Automation Framework** designed
      - `.saved del <id>` / `.saved clear confirm` — delete one or all saved entries
 
 7. **⚙️ Ultimate Utility Arsenal**
-   - **User Finder (`.suser`)**: Search users by username, global display name, or nickname inside a single server (`.suser <server_id> <name>` or `.suser this <name>`) or across all servers (`.suser all <name>`), with `.suser n` / `.suser p` pagination.
+   - **User Finder (`.suser` &amp; Live Web Search)**: Search users as you type from the homepage User Finder bar across all servers, friends, and DMs by username, global display name, nickname, or User ID (including `.suser <server_id | all | this> <name>` with pagination), and inspect full profiles (banner, avatar, bio, pronouns, mutual servers, and connected accounts).
    - **Snipe (`.snipe`)**: Retrieve deleted messages instantly.
    - **AFK Mode (`.afk`)**: Set custom away messages.
    - **Keyword Auto-Responder (`.autoreply`)**: Automatically reply to specific phrases dynamically.
@@ -82,8 +86,9 @@ Project Storm God is a highly advanced **Discord Automation Framework** designed
    - Type `.help` to generate a gorgeous, dynamically-rendered image dashboard utilizing Google Fonts and custom gradient UI cards.
    - Fully interactive Discord buttons for fast category navigation.
 
-9. **💻 Real-Time Web Dashboard**
-   - Control your active listeners, target channels, and automation loops from a stunning web-based GUI running on localhost.
+9. **💻 Real-Time Web Dashboard &amp; Profile Management**
+   - Control your active user tokens cleanly (automatic normalization, live reload without tight retry loops), target channels, and automation loops from the Web GUI running on localhost.
+   - View live Discord profile cards (animated PFP, banner/accent, About Me bio, presence status, and custom status) and update status, custom status, or bio directly from **Profiles**.
 
 ---
 
@@ -201,6 +206,13 @@ Start the backend and the Web UI simultaneously:
 python main.py
 ```
 Open your browser and navigate to `http://localhost:8085` to access the Project Storm God control panel.
+
+### 5. One-Click Cloud Deployment (Render Docker)
+Click the **Deploy to Render** button at the top of this README (or connect your fork in Render using the included [`render.yaml`](render.yaml) Blueprint and [`Dockerfile`](Dockerfile)):
+- Uses **Docker** (`runtime: docker`) with automatic `/healthz` health checks and zero blocking secret prompts on Blueprint creation; optional `DISCORD_TOKEN` / `DISCORD_TOKEN2`, `DASHBOARD_PASSWORD`, and Supabase credentials (`SUPABASE_URL`, `SUPABASE_SECRET_KEY`) can be set in Render Dashboard -> **Environment** with **no secrets committed to Git**.
+- Single-port cloud fallbacks built in: if WebSocket port `8086` is unavailable over HTTPS/cloud proxies, the Web UI automatically switches to **Server-Sent Events (`/api/events`)** and **HTTP state polling (`/api/state`)**, and boots safely even before a token or `config.txt` is created.
+
+See [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md) for full details.
 
 ---
 

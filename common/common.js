@@ -14,6 +14,7 @@ let socket = null;
 let localConfig = {};
 let notificationsEnabled = false;
 let structuredCatches = [];
+let _lastRenderedProfilesKey = '';
 
 // Dynamic Audio Synthesizer Hook
 const AudioContext = window.AudioContext || window.webkitAudioContext;
@@ -109,70 +110,455 @@ function closeToast() {
     if (t) t.classList.remove('show');
 }
 
-function connectWebSocket() {
+let _sseSource = null;
+let _sseRetryTimer = null;
+let _pollTimer = null;
+let _lastPolledConfigJson = null;
+let _liveToastShown = false;
+
+function _setNetStatus(active, label = 'System Active') {
     const badge = document.getElementById('net-badge');
     const badgetxt = document.getElementById('badge-txt');
-    
-    socket = new WebSocket('ws://' + window.location.hostname + ':8086');
+    if (badge && badgetxt) {
+        badge.className = active ? 'status-badge connected' : 'status-badge';
+        badgetxt.textContent = label;
+    }
+}
+
+let _latestAccountsState = { connected: 0, configured: 0, accounts: [] };
+let _selectedNavSlot = parseInt((typeof localStorage !== 'undefined' && localStorage.getItem('sg_active_nav_slot')) || '1', 10) || 1;
+const _navProfileInFlight = {};
+const _navProfileFailTs = {};
+
+function _readNavProfileCache() {
+    try {
+        const raw = sessionStorage.getItem('sg_nav_profiles_v1');
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (_) {
+        return {};
+    }
+}
+
+function _writeNavProfileCache(key, data) {
+    try {
+        const cache = _readNavProfileCache();
+        cache[key] = { ts: Date.now(), data };
+        sessionStorage.setItem('sg_nav_profiles_v1', JSON.stringify(cache));
+    } catch (_) {}
+}
+
+function _collectConfiguredAccountSlots() {
+    const slotsMap = {};
+    const cfg = (typeof localConfig === 'object' && localConfig) ? localConfig : {};
+    const rawKeys = Object.keys(cfg).filter(k => k.startsWith('token') && !k.startsWith('token_status') && !k.endsWith('_configured'));
+    const cfgFlagKeys = Object.keys(cfg).filter(k => k.startsWith('token') && k.endsWith('_configured') && cfg[k]).map(k => k.slice(0, -'_configured'.length));
+    const keys = [...new Set([...rawKeys, ...cfgFlagKeys])].sort((a, b) => {
+        if (a === 'token') return -1;
+        if (b === 'token') return 1;
+        return a.localeCompare(b, undefined, { numeric: true });
+    });
+    for (const k of keys) {
+        const tok = normalizeTokenInput(cfg[k] || '');
+        const isConfiguredFlag = Boolean(cfg[`${k}_configured`]);
+        if ((!tok || tok === 'YOUR_TOKEN_HERE') && !isConfiguredFlag) continue;
+        const suffix = k.slice('token'.length);
+        const sKey = 'token_status' + suffix;
+        const slotNum = suffix === '' ? 1 : (parseInt(suffix, 10) || (Object.keys(slotsMap).length + 1));
+        slotsMap[slotNum] = {
+            slot: slotNum,
+            token: tok === 'YOUR_TOKEN_HERE' ? '' : tok,
+            configured: Boolean((tok && tok !== 'YOUR_TOKEN_HERE') || isConfiguredFlag),
+            enabled: String(cfg[sKey] || 'enabled').trim().toLowerCase() === 'enabled',
+        };
+    }
+    const gwList = Array.isArray(_latestAccountsState.accounts) ? _latestAccountsState.accounts : [];
+    for (const acc of gwList) {
+        const slotNum = Number(acc.slot || 1);
+        if (!slotsMap[slotNum]) {
+            slotsMap[slotNum] = { slot: slotNum, token: '', configured: true, enabled: true, gw: acc };
+        } else {
+            slotsMap[slotNum].gw = acc;
+        }
+    }
+    return Object.values(slotsMap).sort((a, b) => a.slot - b.slot);
+}
+
+function closeNavAccountMenu() {
+    const dd = document.getElementById('nav-account-dropdown');
+    const btn = document.getElementById('nav-account-btn');
+    if (dd) dd.style.display = 'none';
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function toggleNavAccountMenu(ev) {
+    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+    const dd = document.getElementById('nav-account-dropdown');
+    const btn = document.getElementById('nav-account-btn');
+    if (!dd) return;
+    const willOpen = dd.style.display === 'none' || !dd.style.display;
+    dd.style.display = willOpen ? 'block' : 'none';
+    if (btn) btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    if (willOpen) refreshNavAccountWidget();
+}
+
+function selectNavAccount(slotNum) {
+    _selectedNavSlot = Number(slotNum) || 1;
+    try { localStorage.setItem('sg_active_nav_slot', String(_selectedNavSlot)); } catch (_) {}
+    refreshNavAccountWidget();
+    closeNavAccountMenu();
+    const acc = _collectConfiguredAccountSlots().find(a => a.slot === _selectedNavSlot);
+    const label = (acc && acc.gw && acc.gw.username) ? acc.gw.username : `Account ${slotNum}`;
+    showToast('ACCOUNT', `Active view: ${label}`);
+}
+
+function refreshNavAccountWidget() {
+    const pfpEl = document.getElementById('nav-account-pfp');
+    const dotEl = document.getElementById('nav-account-dot');
+    const badgeEl = document.getElementById('nav-multi-badge');
+    const btnEl = document.getElementById('nav-account-btn');
+    const listEl = document.getElementById('nav-account-list');
+    const hdrEl = document.getElementById('nav-acc-header-title');
+    if (!pfpEl) return;
+
+    const slots = _collectConfiguredAccountSlots();
+    const cache = _readNavProfileCache();
+    const now = Date.now();
+
+    const rows = slots.map(s => {
+        const snap = (typeof _profileSnapshotBySlot === 'object' && _profileSnapshotBySlot[s.slot]) || null;
+        const tokKey = s.token ? s.token.slice(0, 14) : `slot_${s.slot}`;
+        const cachedEntry = cache[tokKey];
+        const cachedData = (cachedEntry && (now - cachedEntry.ts) < 180000) ? cachedEntry.data : null;
+        const prof = snap || cachedData;
+
+        if (!s.gw && !prof && (s.token || s.configured) && !_navProfileInFlight[tokKey] && (!(_navProfileFailTs[tokKey]) || (now - _navProfileFailTs[tokKey]) > 60000)) {
+            _navProfileInFlight[tokKey] = true;
+            const meUrl = s.token ? `/api/discord/me?token=${encodeURIComponent(s.token)}` : `/api/discord/me?slot=${encodeURIComponent(s.slot)}`;
+            fetch(meUrl)
+                .then(r => r.ok ? r.json() : null)
+                .then(d => {
+                    if (d && d.id) {
+                        _writeNavProfileCache(tokKey, d);
+                    } else {
+                        _navProfileFailTs[tokKey] = Date.now();
+                    }
+                })
+                .catch(() => { _navProfileFailTs[tokKey] = Date.now(); })
+                .finally(() => {
+                    delete _navProfileInFlight[tokKey];
+                    refreshNavAccountWidget();
+                });
+        }
+
+        const uid = (s.gw && s.gw.id) || (prof && prof.id) || '';
+        const avFromProf = prof && (prof.avatar_url || (prof.avatar ? `https://cdn.discordapp.com/avatars/${prof.id}/${prof.avatar}.${String(prof.avatar).startsWith('a_') ? 'gif' : 'png'}?size=64` : ''));
+        const avatar = _safeHttpsUrl((s.gw && s.gw.avatar_url) || avFromProf) || (uid ? getDefaultDiscordAvatar(uid) : '/assets/app_icon.png');
+        const displayName = (prof && (prof.global_name || prof.username)) || (s.gw && s.gw.username) || `Account ${s.slot}`;
+        const handle = (prof && prof.username) ? `@${prof.username}` : ((s.gw && s.gw.id) ? `ID: ${s.gw.id}` : (s.enabled ? 'Token configured' : 'Paused / Hold'));
+        const online = Boolean(s.gw);
+        const failedAuth = Boolean(!s.gw && _navProfileFailTs[tokKey]);
+        return {
+            slot: s.slot,
+            avatar,
+            displayName,
+            handle,
+            enabled: s.enabled,
+            online,
+            failedAuth,
+        };
+    });
+
+    if (!rows.length) {
+        pfpEl.src = '/assets/app_icon.png';
+        if (dotEl) {
+            dotEl.style.background = 'var(--c1)';
+            dotEl.style.boxShadow = '0 0 8px var(--c1)';
+        }
+        if (badgeEl) badgeEl.style.display = 'none';
+        if (btnEl) btnEl.title = 'No Discord Account Connected — Click for options';
+        if (hdrEl) hdrEl.textContent = 'ACCOUNTS (0)';
+        if (listEl) {
+            listEl.innerHTML = `<div style="padding:14px; font-size:12px; color:rgba(255,255,255,0.65); line-height:1.45;">No active Discord account connected yet. Open <a href="/pages/profiles.html" style="color:var(--c2); text-decoration:underline;">Profiles</a> to add your user token.</div>`;
+        }
+        return;
+    }
+
+    let active = rows.find(r => r.slot === _selectedNavSlot) || rows.find(r => r.online) || rows[0];
+    _selectedNavSlot = active.slot;
+
+    pfpEl.src = active.avatar;
+    const activeColor = active.online ? '#00e676' : (active.failedAuth ? '#ff3333' : 'var(--c2)');
+    if (dotEl) {
+        dotEl.style.background = activeColor;
+        dotEl.style.boxShadow = `0 0 8px ${activeColor}`;
+        dotEl.title = active.online ? 'Connected' : (active.failedAuth ? 'Invalid/Expired Token' : 'Configured');
+    }
+    if (btnEl) btnEl.title = `${active.displayName} (${active.handle})${rows.length > 1 ? ` — ${rows.length} accounts` : ''}`;
+
+    if (badgeEl) {
+        if (rows.length > 1) {
+            badgeEl.textContent = `${rows.length} ▾`;
+            badgeEl.style.display = 'inline-flex';
+        } else {
+            badgeEl.style.display = 'none';
+        }
+    }
+    if (hdrEl) hdrEl.textContent = rows.length > 1 ? `ACCOUNTS (${rows.length}) — SWITCH` : 'ACTIVE ACCOUNT';
+
+    if (listEl) {
+        listEl.innerHTML = rows.map(r => {
+            const isSel = r.slot === active.slot;
+            const stCol = r.online ? '#00e676' : (r.failedAuth ? '#ff3333' : 'var(--c2)');
+            const stLbl = r.online ? 'ONLINE' : (r.failedAuth ? 'INVALID' : (r.enabled ? 'WAIT' : 'HOLD'));
+            return `
+                <button type="button" class="nav-acc-item ${isSel ? 'active' : ''}" role="menuitem" onclick="selectNavAccount(${r.slot})">
+                    <div style="position:relative; flex-shrink:0;">
+                        <img src="${_escapeHtml(r.avatar)}" alt="${_escapeHtml(r.displayName)}" style="width:32px; height:32px; border-radius:50%; object-fit:cover; border:1.5px solid ${stCol}; background:#111; display:block;" onerror="this.onerror=null;this.src='/assets/app_icon.png';">
+                        <span style="position:absolute; bottom:0; right:0; width:8px; height:8px; border-radius:50%; background:${stCol}; border:1.5px solid #050505;"></span>
+                    </div>
+                    <div style="min-width:0; flex:1;">
+                        <div style="font-size:12px; font-weight:700; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${_escapeHtml(r.displayName)}</div>
+                        <div style="font-size:10px; color:var(--c2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${_escapeHtml(r.handle)}</div>
+                    </div>
+                    <div style="display:flex; flex-direction:column; align-items:flex-end; gap:2px; flex-shrink:0;">
+                        <span style="font-size:9px; font-weight:700; letter-spacing:0.08em; color:${stCol};">${stLbl}</span>
+                        ${isSel ? '<span style="font-size:8px; color:rgba(255,255,255,0.65); letter-spacing:0.08em;">ACTIVE</span>' : `<span style="font-size:8px; color:rgba(255,255,255,0.35);">#${r.slot}</span>`}
+                    </div>
+                </button>`;
+        }).join('');
+    }
+}
+
+document.addEventListener('click', (e) => {
+    const wrap = document.getElementById('nav-account-wrap');
+    if (wrap && !wrap.contains(e.target)) {
+        closeNavAccountMenu();
+    }
+});
+
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        closeNavAccountMenu();
+    }
+});
+
+function _handleLiveFrame(frame) {
+    if (!frame || typeof frame !== 'object') return;
+    const msg = frame;
+    if (frame.type === 'config') {
+        localConfig = frame.data;
+        renderConfigToInputs();
+        refreshNavAccountWidget();
+        if (document.getElementById('profiles-container')) {
+            renderDynamicProfiles();
+        }
+    } else if (frame.type === 'log') {
+        appendSystemLog(frame.data);
+    } else if (frame.type === 'logs' && Array.isArray(frame.data)) {
+        frame.data.forEach(item => appendSystemLog(item));
+    } else if (msg.type === 'structured_logs') {
+        structuredCatches = msg.data || [];
+        try {
+            localStorage.setItem('structuredCatches', JSON.stringify(structuredCatches));
+        } catch (_) {}
+        if (document.getElementById('catchesGallery')) {
+            renderCatchesGallery();
+        }
+        updateAcquisitionsMetrics();
+    } else if (msg.type === 'history_cleared') {
+        structuredCatches = [];
+        try {
+            localStorage.setItem('structuredCatches', JSON.stringify(structuredCatches));
+        } catch (_) {}
+        if (document.getElementById('catchesGallery')) {
+            renderCatchesGallery();
+        }
+        updateAcquisitionsMetrics();
+        showToast('History Cleared', 'The catch history database has been wiped.');
+    } else if (msg.type === 'structured_log') {
+        handleNewCaptureLog(frame.data);
+    } else if (frame.type === 'engine_state') {
+        handleEngineState(frame.data, frame.image_url);
+    } else if (frame.type === 'balance_update') {
+        const pEl = document.getElementById('metric-credits') || document.getElementById('metric-pokecoins');
+        if (pEl) {
+            pEl.textContent = parseInt(frame.data || 0).toLocaleString();
+        }
+    } else if (frame.type === 'accounts_status') {
+        updateConnectedAccountsUI(frame.data);
+    } else if (frame.type === 'media_stats') {
+        updateMediaStatsUI(frame.data);
+    } else if (frame.type === 'cmd_activity') {
+        updateCmdActivityUI(frame.data);
+    }
+}
+
+function _startPollingFallback() {
+    if (_pollTimer) return;
+    const pollOnce = async () => {
+        try {
+            const res = await fetch('/api/state', { cache: 'no-store' });
+            if (!res.ok) return;
+            const snap = await res.json();
+            _setNetStatus(true, 'System Active');
+            if (snap.config) {
+                const cfgJson = JSON.stringify(snap.config);
+                if (cfgJson !== _lastPolledConfigJson) {
+                    _lastPolledConfigJson = cfgJson;
+                    _handleLiveFrame({ type: 'config', data: snap.config });
+                }
+            }
+            if (snap.accounts) _handleLiveFrame({ type: 'accounts_status', data: snap.accounts });
+            if (snap.media) _handleLiveFrame({ type: 'media_stats', data: snap.media });
+            if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
+        } catch (_) {
+            _setNetStatus(false, 'Reconnecting...');
+        }
+    };
+    pollOnce();
+    _pollTimer = setInterval(pollOnce, 3500);
+}
+
+function _connectSSEFallback() {
+    if (typeof EventSource === 'undefined') {
+        _startPollingFallback();
+        return;
+    }
+    if (_sseRetryTimer) {
+        clearTimeout(_sseRetryTimer);
+        _sseRetryTimer = null;
+    }
+    if (_sseSource) {
+        try { _sseSource.close(); } catch (_) {}
+        _sseSource = null;
+    }
+    const es = new EventSource('/api/events');
+    _sseSource = es;
+
+    es.onopen = () => {
+        if (_sseRetryTimer) {
+            clearTimeout(_sseRetryTimer);
+            _sseRetryTimer = null;
+        }
+        if (_pollTimer) {
+            clearInterval(_pollTimer);
+            _pollTimer = null;
+        }
+        _setNetStatus(true, 'System Active');
+        if (!_liveToastShown) {
+            _liveToastShown = true;
+            showToast('SYSTEM', 'Live Stream Connected');
+        }
+    };
+
+    es.onmessage = (event) => {
+        try {
+            const frame = JSON.parse(event.data);
+            _handleLiveFrame(frame);
+        } catch (_) {}
+    };
+
+    es.onerror = () => {
+        try { es.close(); } catch (_) {}
+        if (_sseSource !== es) return;
+        _sseSource = null;
+        _startPollingFallback();
+        if (_sseRetryTimer) clearTimeout(_sseRetryTimer);
+        _sseRetryTimer = setTimeout(() => {
+            _sseRetryTimer = null;
+            if (!_sseSource && (!socket || socket.readyState !== WebSocket.OPEN)) {
+                _connectSSEFallback();
+            }
+        }, 6000);
+    };
+}
+
+async function connectWebSocket() {
+    const isHttps = window.location.protocol === 'https:';
+    const isLocalHost = ['localhost', '127.0.0.1', ''].includes(window.location.hostname);
+    if (isHttps || !isLocalHost) {
+        _connectSSEFallback();
+        return;
+    }
+
+    let wsPort = 0;
+    try {
+        const res = await fetch('/api/state', { cache: 'no-store' });
+        if (res.ok) {
+            const snap = await res.json();
+            wsPort = Number(snap.ws_port || 0);
+            if (snap.config) {
+                _lastPolledConfigJson = JSON.stringify(snap.config);
+                _handleLiveFrame({ type: 'config', data: snap.config });
+            }
+            if (snap.accounts) _handleLiveFrame({ type: 'accounts_status', data: snap.accounts });
+            if (snap.media) _handleLiveFrame({ type: 'media_stats', data: snap.media });
+            if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
+        }
+    } catch (_) {
+        _connectSSEFallback();
+        return;
+    }
+
+    if (!wsPort || wsPort <= 0) {
+        _connectSSEFallback();
+        return;
+    }
+
+    let opened = false;
+    let fellBack = false;
+    const triggerFallback = () => {
+        if (fellBack) return;
+        fellBack = true;
+        _connectSSEFallback();
+    };
+    try {
+        socket = new WebSocket('ws://' + window.location.hostname + ':' + wsPort);
+    } catch (_) {
+        triggerFallback();
+        return;
+    }
 
     socket.onopen = () => {
-        if (badge && badgetxt) {
-            badge.className = 'status-badge connected';
-            badgetxt.textContent = 'System Active';
+        opened = true;
+        if (_sseSource) {
+            try { _sseSource.close(); } catch (_) {}
+            _sseSource = null;
         }
-        showToast('SYSTEM', 'WebSocket Connected');
+        if (_pollTimer) {
+            clearInterval(_pollTimer);
+            _pollTimer = null;
+        }
+        _setNetStatus(true, 'System Active');
+        if (!_liveToastShown) {
+            _liveToastShown = true;
+            showToast('SYSTEM', 'WebSocket Connected');
+        }
     };
 
     socket.onclose = () => {
-        if (badge && badgetxt) {
-            badge.className = 'status-badge';
-            badgetxt.textContent = 'System Offline';
+        if (!opened) {
+            triggerFallback();
+            return;
         }
+        _setNetStatus(false, 'System Offline');
         setTimeout(connectWebSocket, 4000);
     };
 
-    socket.onmessage = (event) => {
-        const frame = JSON.parse(event.data);
-        const msg = frame;
-        if (frame.type === 'config') {
-            localConfig = frame.data;
-            renderConfigToInputs();
-            if (document.getElementById('profiles-container')) {
-                renderDynamicProfiles();
-            }
-        } else if (frame.type === 'log') {
-            appendSystemLog(frame.data);
-        } else if (msg.type === 'structured_logs') {
-            structuredCatches = msg.data || [];
-            localStorage.setItem('structuredCatches', JSON.stringify(structuredCatches));
-            if (document.getElementById('catchesGallery')) {
-                renderCatchesGallery();
-            }
-            updateAcquisitionsMetrics();
-        } else if (msg.type === 'history_cleared') {
-            structuredCatches = [];
-            localStorage.setItem('structuredCatches', JSON.stringify(structuredCatches));
-            if (document.getElementById('catchesGallery')) {
-                renderCatchesGallery();
-            }
-            updateAcquisitionsMetrics();
-            showToast('History Cleared', 'The catch history database has been wiped.');
-        } else if (msg.type === 'structured_log') {
-            handleNewCaptureLog(frame.data);
-        } else if (frame.type === 'engine_state') {
-            handleEngineState(frame.data, frame.image_url);
-        } else if (frame.type === 'balance_update') {
-            const pEl = document.getElementById('metric-pokecoins');
-            if (pEl) {
-                pEl.textContent = parseInt(frame.data || 0).toLocaleString();
-            }
-        } else if (frame.type === 'accounts_status') {
-            updateConnectedAccountsUI(frame.data);
-        } else if (frame.type === 'media_stats') {
-            updateMediaStatsUI(frame.data);
-        } else if (frame.type === 'cmd_activity') {
-            updateCmdActivityUI(frame.data);
+    socket.onerror = () => {
+        if (!opened) {
+            try { socket.close(); } catch (_) {}
+            triggerFallback();
         }
+    };
+
+    socket.onmessage = (event) => {
+        try {
+            const frame = JSON.parse(event.data);
+            _handleLiveFrame(frame);
+        } catch (_) {}
     };
 }
 
@@ -183,6 +569,20 @@ function _escapeHtml(str) {
     return String(str || '').replace(/[&<>"']/g, ch => (
         { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
     ));
+}
+
+function _safeHttpsUrl(url) {
+    if (typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (!/^https:\/\//i.test(trimmed)) return '';
+    if (/[\s"'()<>\\`]/.test(trimmed)) return '';
+    return trimmed;
+}
+
+function _safeHexColor(hex) {
+    if (typeof hex !== 'string') return '';
+    const trimmed = hex.trim();
+    return /^#[0-9a-fA-F]{3,8}$/.test(trimmed) ? trimmed : '';
 }
 
 function updateCmdActivityUI(data) {
@@ -334,6 +734,10 @@ function updateMediaStatsUI(stats) {
 }
 
 function updateConnectedAccountsUI(status) {
+    if (status && typeof status === 'object') {
+        _latestAccountsState = status;
+        refreshNavAccountWidget();
+    }
     const countEl = document.getElementById('accounts-connected-count');
     const dotEl = document.getElementById('accounts-connected-dot');
     const badgeEl = document.getElementById('accounts-connected-badge');
@@ -504,30 +908,13 @@ function deleteCustomPhrase(idx) {
 }
 
 /* ══ HOME USER SEARCH GUI (.suser) ══ */
-let _suserSpinTimer = null;
-
-function openUserSearchModal() {
-    const modal = document.getElementById('suser-modal');
-    if (!modal) return;
-    modal.style.display = 'flex';
-    const qInput = document.getElementById('suser-query');
-    if (qInput) setTimeout(() => qInput.focus(), 40);
-}
-
-function closeUserSearchModal() {
-    const modal = document.getElementById('suser-modal');
-    if (modal) modal.style.display = 'none';
-    if (_suserSpinTimer) {
-        clearInterval(_suserSpinTimer);
-        _suserSpinTimer = null;
-    }
-}
-
-function toggleSuserScope() {
-    const mode = document.getElementById('suser-scope-mode')?.value || 'all';
-    const sid = document.getElementById('suser-server-id');
-    if (sid) sid.style.display = mode === 'server' ? 'block' : 'none';
-}
+let _homeSuserTimer = null;
+let _homeSuserDebounce = null;
+let _homeSuserPoll = null;
+let _homeSuserAbort = null;
+let _homeGuildsLoaded = false;
+const _userProfileReqSeq = {};
+const _userProfileAbort = {};
 
 function copyTextValue(val, btn) {
     const text = String(val || '');
@@ -542,23 +929,464 @@ function copyTextValue(val, btn) {
     showToast('COPIED', text);
 }
 
-async function runGuiUserSearch() {
-    const mode = document.getElementById('suser-scope-mode')?.value || 'all';
-    const serverId = (document.getElementById('suser-server-id')?.value || '').trim();
-    const query = (document.getElementById('suser-query')?.value || '').trim();
-    const statusEl = document.getElementById('suser-status-line');
-    const resultsEl = document.getElementById('suser-results');
-    const submitBtn = document.getElementById('suser-submit-btn');
+async function loadHomeSearchGuilds(forceRefresh = false) {
+    const selectEl = document.getElementById('home-suser-scope-mode');
+    const countEl = document.getElementById('home-suser-server-count');
+    if (!selectEl) return;
+    if (_homeGuildsLoaded && !forceRefresh) return;
 
+    const prevVal = selectEl.value || 'all';
+    if (countEl) countEl.textContent = 'SYNCING SERVERS...';
+    try {
+        const r = await fetch('/api/discord/guilds');
+        const guilds = await r.json();
+        if (!Array.isArray(guilds)) {
+            if (countEl) countEl.textContent = 'ALL SERVERS & DMs';
+            return;
+        }
+        _homeGuildsLoaded = true;
+        const sorted = [...guilds].sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+        let optionsHtml = `<option value="all" style="background:#000;">All Servers &amp; Contacts (${sorted.length})</option>`;
+        for (const g of sorted) {
+            if (!g || !g.id) continue;
+            const gid = _escapeHtml(String(g.id));
+            const gname = _escapeHtml(String(g.name || g.id));
+            optionsHtml += `<option value="${gid}" style="background:#000;">Server: ${gname}</option>`;
+        }
+        optionsHtml += `<option value="server" style="background:#000;">Specific Server ID...</option>`;
+        selectEl.innerHTML = optionsHtml;
+        if ([...selectEl.options].some(o => o.value === prevVal)) {
+            selectEl.value = prevVal;
+        }
+        if (countEl) countEl.textContent = `${sorted.length} SERVER(S) + DMs`;
+    } catch (_) {
+        if (countEl) countEl.textContent = 'ALL SERVERS & DMs';
+    }
+}
+
+function handleHomeSuserScopeChange() {
+    const mode = document.getElementById('home-suser-scope-mode')?.value || 'all';
+    const sid = document.getElementById('home-suser-server-id');
+    if (sid) sid.style.display = mode === 'server' ? 'block' : 'none';
+    const q = (document.getElementById('home-suser-query')?.value || '').trim();
+    if (q) runHomeUserSearch(true);
+}
+
+function clearHomeUserSearch() {
+    const qInput = document.getElementById('home-suser-query');
+    const clearBtn = document.getElementById('home-suser-clear-btn');
+    const statusEl = document.getElementById('home-suser-status');
+    const resultsEl = document.getElementById('home-suser-results');
+    const profileEl = document.getElementById('home-suser-full-profile');
+    if (_homeSuserDebounce) {
+        clearTimeout(_homeSuserDebounce);
+        _homeSuserDebounce = null;
+    }
+    if (_homeSuserPoll) {
+        clearTimeout(_homeSuserPoll);
+        _homeSuserPoll = null;
+    }
+    if (_homeSuserAbort) {
+        _homeSuserAbort.abort();
+        _homeSuserAbort = null;
+    }
+    if (_homeSuserTimer) {
+        clearInterval(_homeSuserTimer);
+        _homeSuserTimer = null;
+    }
+    if (qInput) qInput.value = '';
+    if (clearBtn) clearBtn.style.display = 'none';
+    if (profileEl) {
+        profileEl.style.display = 'none';
+        profileEl.innerHTML = '';
+    }
+    if (statusEl) {
+        statusEl.style.color = 'rgba(255,255,255,0.5)';
+        statusEl.textContent = 'Type a username or account name to search across your Discord servers as you type.';
+    }
+    if (resultsEl) {
+        resultsEl.innerHTML = `<div style="text-align:center; padding:18px 12px; color:rgba(255,255,255,0.38); font-family:'Space Grotesk',sans-serif; font-size:12px; letter-spacing:0.08em; text-transform:uppercase;">Live user results will appear here while you type (try searching &ldquo;ryu&rdquo;)</div>`;
+    }
+    if (qInput) qInput.focus();
+}
+
+function closeFullUserProfile(containerId) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    el.style.display = 'none';
+    el.innerHTML = '';
+}
+
+function _renderFullUserProfileHtml(data, containerId) {
+    const uid = _escapeHtml(data.id);
+    const defaultAv = getDefaultDiscordAvatar(data.id);
+    const safeAv = _safeHttpsUrl(data.avatar_url) || defaultAv;
+    const safeBanner = _safeHttpsUrl(data.banner_url);
+    const safeAccent = _safeHexColor(data.accent_color_hex) || 'var(--c1)';
+    const displayName = _escapeHtml(data.global_name || data.username || 'Unknown');
+    const handle = _escapeHtml(data.handle || (data.username ? `@${data.username}` : ''));
+    const pronouns = data.pronouns ? `<span class="sg-tag" style="border-color:rgba(255,255,255,0.28); color:rgba(255,255,255,0.85);">${_escapeHtml(data.pronouns)}</span>` : '';
+    const nick = data.guild_nick ? `<span class="sg-tag" style="border-color:var(--c2); color:var(--c2);">NICK: ${_escapeHtml(data.guild_nick)}</span>` : '';
+    const botBadge = data.bot ? `<span class="sg-tag" style="border-color:var(--c2); color:var(--c2);">BOT</span>` : '';
+    const createdAt = data.created_at ? `<span class="sg-tag">CREATED ${_escapeHtml(data.created_at)}</span>` : '';
+    const bioHtml = data.bio
+        ? _escapeHtml(data.bio).replace(/\n/g, '<br>')
+        : '<span style="color:rgba(255,255,255,0.38); font-style:italic;">No bio set on profile</span>';
+
+    const bannerHtml = safeBanner
+        ? `<div style="position:relative; height:112px; background:#0d0d0d; border-bottom:1px solid rgba(255,255,255,0.1); overflow:hidden;">
+               <img src="${_escapeHtml(safeBanner)}" alt="Profile Banner" style="width:100%; height:100%; object-fit:cover; display:block;" onerror="this.parentElement.style.height='24px'; this.remove();">
+               <div style="position:absolute; inset:0; background:linear-gradient(180deg, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.62) 100%);"></div>
+           </div>`
+        : `<div style="height:28px; background:${safeAccent}; opacity:0.85; border-bottom:1px solid rgba(255,255,255,0.08);"></div>`;
+
+    const mutuals = Array.isArray(data.mutual_guilds) ? data.mutual_guilds : [];
+    const mutualsHtml = mutuals.length
+        ? mutuals.map(g => {
+            const gNick = g.nick ? ` · nick: ${_escapeHtml(g.nick)}` : '';
+            return `<span class="sg-tag" style="color:rgba(255,255,255,0.82);">${_escapeHtml(g.name || g.id)} [${_escapeHtml(g.id)}]${gNick}</span>`;
+        }).join('')
+        : '<span style="font-size:11px; color:rgba(255,255,255,0.4);">No mutual servers exposed</span>';
+
+    const conns = Array.isArray(data.connected_accounts) ? data.connected_accounts : [];
+    const connsHtml = conns.length
+        ? conns.map(c => {
+            const ver = c.verified ? ' ✓' : '';
+            return `<span class="sg-tag" style="border-color:rgba(255,255,255,0.22); color:#fff;">${_escapeHtml(String(c.type || 'link').toUpperCase())}: ${_escapeHtml(c.name || '')}${ver}</span>`;
+        }).join('')
+        : '';
+
+    return `
+        <div style="background:rgba(255,255,255,0.035); border:1px solid rgba(255,255,255,0.16); border-top:2px solid var(--c2); border-radius:4px; overflow:hidden; position:relative;">
+            <button type="button" class="btn btn-ghost-dark" style="position:absolute; top:10px; right:10px; z-index:5; padding:4px 10px; font-size:11px; background:rgba(0,0,0,0.75);" onclick="closeFullUserProfile('${_escapeHtml(containerId)}')">✕ CLOSE</button>
+            ${bannerHtml}
+            <div style="padding:16px 20px 18px;">
+                <div style="display:flex; align-items:flex-end; justify-content:space-between; gap:14px; flex-wrap:wrap; margin-top:${safeBanner ? '-46px' : '0'}; position:relative; z-index:2;">
+                    <div style="display:flex; align-items:flex-end; gap:14px; flex-wrap:wrap;">
+                        <img src="${_escapeHtml(safeAv)}" alt="${displayName}" style="width:76px; height:76px; border-radius:50%; border:3px solid #0a0a0a; box-shadow:0 0 0 2px var(--c1), 0 8px 24px rgba(0,0,0,0.65); object-fit:cover; background:#111; flex-shrink:0;" onerror="this.onerror=null;this.src='${defaultAv}'">
+                        <div style="padding-bottom:2px;">
+                            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                <span style="font-family:'Bebas Neue',sans-serif; font-size:28px; letter-spacing:1.2px; color:#fff; line-height:1;">${displayName}</span>
+                                ${botBadge}
+                            </div>
+                            <div style="font-family:'Space Grotesk',sans-serif; font-size:13px; color:var(--c2); font-weight:700; margin-top:2px;">${handle}</div>
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-ghost-dark" style="padding:6px 12px; font-size:11px;" data-copy="${uid}" onclick="copyTextValue(this.dataset.copy, this)">COPY ID: ${uid}</button>
+                </div>
+
+                <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:12px;">
+                    ${pronouns}${nick}${createdAt}
+                </div>
+
+                <div style="margin-top:14px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.08); font-family:'Space Grotesk',sans-serif;">
+                    <div style="font-size:10px; font-weight:700; letter-spacing:0.12em; text-transform:uppercase; color:rgba(255,255,255,0.45); margin-bottom:5px;">About Me / Bio</div>
+                    <div style="font-size:13px; color:rgba(255,255,255,0.9); line-height:1.5; word-break:break-word;">${bioHtml}</div>
+                </div>
+
+                <div style="margin-top:14px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.08); font-family:'Space Grotesk',sans-serif;">
+                    <div style="font-size:10px; font-weight:700; letter-spacing:0.12em; text-transform:uppercase; color:rgba(255,255,255,0.45); margin-bottom:6px;">Mutual Servers (${mutuals.length})</div>
+                    <div style="display:flex; flex-wrap:wrap; gap:6px;">${mutualsHtml}</div>
+                </div>
+
+                ${conns.length ? `
+                <div style="margin-top:14px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.08); font-family:'Space Grotesk',sans-serif;">
+                    <div style="font-size:10px; font-weight:700; letter-spacing:0.12em; text-transform:uppercase; color:rgba(255,255,255,0.45); margin-bottom:6px;">Connected Accounts (${conns.length})</div>
+                    <div style="display:flex; flex-wrap:wrap; gap:6px;">${connsHtml}</div>
+                </div>` : ''}
+            </div>
+        </div>`;
+}
+
+async function loadFullUserProfile(uid, guildId = '', containerId = 'home-suser-full-profile', triggerBtn = null) {
+    const container = document.getElementById(containerId);
+    if (!container || !uid) return;
+    const cleanUid = String(uid).trim();
+    if (!/^\d+$/.test(cleanUid)) return;
+
+    if (_userProfileAbort[containerId]) {
+        _userProfileAbort[containerId].abort();
+    }
+    const ctrl = new AbortController();
+    _userProfileAbort[containerId] = ctrl;
+    const seq = (_userProfileReqSeq[containerId] = (_userProfileReqSeq[containerId] || 0) + 1);
+
+    container.style.display = 'block';
+    container.innerHTML = `<div style="padding:18px; border:1px solid rgba(255,255,255,0.12); background:rgba(255,255,255,0.03); color:var(--c2); font-family:'Space Grotesk',sans-serif; font-size:12px; letter-spacing:0.08em; text-transform:uppercase;">Loading full Discord profile for ${ _escapeHtml(cleanUid) }...</div>`;
+    if (triggerBtn) triggerBtn.disabled = true;
+
+    try {
+        const gParam = guildId && /^\d+$/.test(String(guildId).trim()) ? `&guild_id=${encodeURIComponent(String(guildId).trim())}` : '';
+        const res = await fetch(`/api/discord/user_profile?id=${encodeURIComponent(cleanUid)}${gParam}`, { signal: ctrl.signal });
+        let data = {};
+        try {
+            data = await res.json();
+        } catch (_) {
+            data = {};
+        }
+        if (_userProfileReqSeq[containerId] !== seq) return;
+        if (!res.ok || !data.ok) {
+            container.innerHTML = `<div style="padding:14px 16px; border:1px solid rgba(255,51,51,0.3); background:rgba(255,51,51,0.08); color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px; display:flex; justify-content:space-between; align-items:center; gap:10px;">
+                <span>[!] Could not load full profile: ${_escapeHtml(data.error || `HTTP ${res.status}`)}</span>
+                <button type="button" class="btn btn-ghost-dark" style="padding:4px 10px; font-size:11px;" onclick="closeFullUserProfile('${_escapeHtml(containerId)}')">✕</button>
+            </div>`;
+            return;
+        }
+        container.innerHTML = _renderFullUserProfileHtml(data, containerId);
+        container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (_userProfileReqSeq[containerId] !== seq) return;
+        container.innerHTML = `<div style="padding:14px 16px; border:1px solid rgba(255,51,51,0.3); background:rgba(255,51,51,0.08); color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">[!] ${_escapeHtml(err.message || String(err))}</div>`;
+    } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+    }
+}
+
+function _renderUserSearchResults(list, resultsEl, profileTargetId) {
+    if (!resultsEl) return;
+    resultsEl.innerHTML = list.map((u, idx) => {
+        const display = u.global_name || u.username || 'Unknown';
+        const safeId = _escapeHtml(u.id);
+        const defaultAv = getDefaultDiscordAvatar(u.id);
+        const safeAv = _safeHttpsUrl(u.avatar_url) || defaultAv;
+        const botBadge = u.bot ? '<span class="sg-tag" style="margin-left:6px; border-color:var(--c2); color:var(--c2);">BOT</span>' : '';
+        const servers = Array.isArray(u.servers) ? u.servers : [];
+        const firstRealGuild = servers.find(s => /^\d+$/.test(String(s.id || '')));
+        const guildHint = firstRealGuild ? String(firstRealGuild.id) : '';
+        const serversHtml = servers.map(s => {
+            const nick = s.nick ? ` · nick: ${_escapeHtml(s.nick)}` : '';
+            const idTag = /^\d+$/.test(String(s.id || '')) ? ` [${_escapeHtml(s.id)}]` : '';
+            return `<span class="sg-tag">${_escapeHtml(s.name)}${idTag}${nick}</span>`;
+        }).join(' ');
+        return `
+            <div style="padding:12px 14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1); border-left:2px solid var(--c1); display:flex; flex-direction:column; gap:8px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+                    <div style="display:flex; align-items:center; gap:12px; min-width:0; flex:1;">
+                        <img src="${_escapeHtml(safeAv)}" alt="${_escapeHtml(display)}" style="width:42px; height:42px; border-radius:50%; border:2px solid var(--c1); object-fit:cover; background:#111; flex-shrink:0;" onerror="this.onerror=null;this.src='${defaultAv}'">
+                        <div style="min-width:0;">
+                            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                                <span style="font-family:'Space Grotesk',sans-serif; font-size:11px; color:rgba(255,255,255,0.4);">#${idx + 1}</span>
+                                <span style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:14px; color:#fff;">${_escapeHtml(display)}</span>${botBadge}
+                                <span style="font-family:'Space Grotesk',sans-serif; font-size:12px; color:var(--c2);">${_escapeHtml(u.handle)}</span>
+                            </div>
+                            <div style="font-family:'Space Grotesk',sans-serif; font-size:10px; color:rgba(255,255,255,0.42); margin-top:2px;">ID: <span style="font-family:monospace;">${safeId}</span></div>
+                        </div>
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                        <button type="button" class="btn btn-secondary" style="padding:5px 12px; font-size:11px;" onclick="loadFullUserProfile('${safeId}', '${_escapeHtml(guildHint)}', '${_escapeHtml(profileTargetId)}', this)">FULL PROFILE</button>
+                        <button type="button" class="btn btn-ghost-dark" style="padding:5px 10px; font-size:11px;" data-copy="${safeId}" onclick="copyTextValue(this.dataset.copy, this)">COPY ID</button>
+                    </div>
+                </div>
+                ${serversHtml ? `<div style="display:flex; flex-wrap:wrap; gap:5px;">${serversHtml}</div>` : ''}
+            </div>`;
+    }).join('');
+}
+
+function debouncedHomeUserSearch() {
+    const queryEl = document.getElementById('home-suser-query');
+    const clearBtn = document.getElementById('home-suser-clear-btn');
+    const statusEl = document.getElementById('home-suser-status');
+    const query = (queryEl?.value || '').trim();
+    if (clearBtn) clearBtn.style.display = query ? 'inline-flex' : 'none';
+    if (_homeSuserDebounce) clearTimeout(_homeSuserDebounce);
+    if (!query) {
+        clearHomeUserSearch();
+        return;
+    }
+    if (query.length < 2 && !/^\d+$/.test(query)) {
+        if (statusEl) {
+            statusEl.style.color = 'rgba(255,255,255,0.5)';
+            statusEl.textContent = 'Type at least 2 characters for gentle background search (or press Enter)...';
+        }
+        return;
+    }
+    _homeSuserDebounce = setTimeout(() => {
+        runHomeUserSearch(false);
+    }, 650);
+}
+
+async function _runBackgroundSearchFlow({
+    scope,
+    query,
+    statusEl,
+    resultsEl,
+    profileEl,
+    profileTargetId,
+    submitBtn,
+    ctrl,
+    getTimer,
+    setTimer,
+    getPoll,
+    setPoll,
+}) {
+    const frames = ['|', '/', '-', '\\'];
+    let tick = 0;
+    if (getTimer()) clearInterval(getTimer());
+    const scopeLabel = scope === 'all' ? 'all servers & contacts' : 'server ' + scope;
+    if (statusEl) {
+        statusEl.style.color = 'var(--c2)';
+        statusEl.textContent = `[${frames[0]}] Starting gentle background scan in ${scopeLabel} for "${query}"...`;
+    }
+    setTimer(setInterval(() => {
+        tick++;
+        const ch = frames[tick % frames.length];
+        if (statusEl && statusEl.textContent.startsWith('[')) {
+            statusEl.textContent = statusEl.textContent.replace(/^\[.\]/, `[${ch}]`);
+        }
+    }, 150));
+
+    const applyPayload = async (data, isFinal) => {
+        let list = Array.isArray(data.results) ? data.results : [];
+        let totalCount = data.total || list.length;
+
+        if (isFinal && !list.length && /^\d{15,22}$/.test(query)) {
+            const upRes = await fetch(`/api/discord/user_profile?id=${encodeURIComponent(query)}`, { signal: ctrl.signal });
+            if (!ctrl.signal.aborted && upRes.ok) {
+                const upData = await upRes.json();
+                if (upData && upData.ok && upData.id) {
+                    list = [{
+                        id: upData.id,
+                        username: upData.username,
+                        handle: upData.handle,
+                        global_name: upData.global_name,
+                        avatar_url: upData.avatar_url,
+                        bot: upData.bot,
+                        servers: Array.isArray(upData.mutual_guilds) ? upData.mutual_guilds : []
+                    }];
+                    totalCount = 1;
+                    if (profileEl) {
+                        profileEl.style.display = 'block';
+                        profileEl.innerHTML = _renderFullUserProfileHtml(upData, profileTargetId);
+                    }
+                }
+            }
+        }
+
+        if (data.error && !list.length && isFinal) {
+            if (statusEl) {
+                statusEl.style.color = 'var(--c1)';
+                statusEl.textContent = `[!] ${data.error}`;
+            }
+            if (resultsEl) {
+                resultsEl.innerHTML = `<div style="text-align:center; padding:20px 12px; color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">${_escapeHtml(data.error)}</div>`;
+            }
+            return;
+        }
+
+        if (statusEl) {
+            if (data.pending) {
+                const progress = data.total_guilds ? `${data.scanned || 0}/${data.total_guilds} servers` : 'warming contacts & cache';
+                statusEl.style.color = 'var(--c2)';
+                statusEl.textContent = `[|] Background scan (${progress}) — ${totalCount} match(es) so far...`;
+            } else {
+                const warn = data.error ? ` — ${data.error}` : (data.errors ? ` (${data.errors} error(s))` : '');
+                statusEl.style.color = list.length ? '#fff' : 'var(--c2)';
+                statusEl.textContent = `[*] ${totalCount} match(es) in ${data.scope}${warn}`;
+            }
+        }
+
+        if (list.length) {
+            _renderUserSearchResults(list, resultsEl, profileTargetId);
+        } else if (isFinal) {
+            if (resultsEl) {
+                resultsEl.innerHTML = `<div style="text-align:center; padding:20px 12px; color:rgba(255,255,255,0.45); font-family:'Space Grotesk',sans-serif; font-size:12px;">No users matched "${_escapeHtml(query)}". Try another spelling or refresh servers.</div>`;
+            }
+        }
+    };
+
+    try {
+        const res = await fetch(`/api/suser?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(query)}&async=1`, { signal: ctrl.signal });
+        let data = {};
+        try { data = await res.json(); } catch (_) { data = {}; }
+        if (ctrl.signal.aborted) return;
+
+        if (!res.ok || !data.ok) {
+            if (getTimer()) { clearInterval(getTimer()); setTimer(null); }
+            const errText = data.error || `Search failed (HTTP ${res.status})`;
+            const tokenHint = res.status === 401 || /token/i.test(errText)
+                ? ' Update your active Discord user token on the Profiles page.'
+                : '';
+            if (statusEl) {
+                statusEl.style.color = 'var(--c1)';
+                statusEl.textContent = `[!] ${errText}`;
+            }
+            if (resultsEl) {
+                resultsEl.innerHTML = `<div style="text-align:center; padding:20px 12px; color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">${_escapeHtml(errText + tokenHint)}</div>`;
+            }
+            if (submitBtn) submitBtn.disabled = false;
+            return;
+        }
+
+        await applyPayload(data, !data.pending);
+        if (!data.pending || !data.job_id) {
+            if (getTimer()) { clearInterval(getTimer()); setTimer(null); }
+            if (submitBtn) submitBtn.disabled = false;
+            return;
+        }
+
+        const jobId = data.job_id;
+        const pollStep = async () => {
+            if (ctrl.signal.aborted) return;
+            try {
+                const stRes = await fetch(`/api/suser/status?job_id=${encodeURIComponent(jobId)}`, { signal: ctrl.signal, cache: 'no-store' });
+                if (ctrl.signal.aborted) return;
+                if (!stRes.ok) {
+                    if (getTimer()) { clearInterval(getTimer()); setTimer(null); }
+                    if (submitBtn) submitBtn.disabled = false;
+                    return;
+                }
+                const stData = await stRes.json();
+                await applyPayload(stData, !stData.pending);
+                if (stData.pending && !ctrl.signal.aborted) {
+                    setPoll(setTimeout(pollStep, 1100));
+                } else {
+                    if (getTimer()) { clearInterval(getTimer()); setTimer(null); }
+                    setPoll(null);
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+            } catch (err) {
+                if (err && err.name === 'AbortError') return;
+                if (getTimer()) { clearInterval(getTimer()); setTimer(null); }
+                setPoll(null);
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        };
+        setPoll(setTimeout(pollStep, 900));
+    } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (getTimer()) { clearInterval(getTimer()); setTimer(null); }
+        if (statusEl) {
+            statusEl.style.color = 'var(--c1)';
+            statusEl.textContent = `[!] Request error: ${err.message || err}`;
+        }
+        if (resultsEl) {
+            resultsEl.innerHTML = `<div style="text-align:center; padding:20px 12px; color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">${_escapeHtml(err.message || String(err))}</div>`;
+        }
+        if (submitBtn) submitBtn.disabled = false;
+    }
+}
+
+async function runHomeUserSearch(immediate = true) {
+    const mode = document.getElementById('home-suser-scope-mode')?.value || 'all';
+    const serverId = (document.getElementById('home-suser-server-id')?.value || '').trim();
+    const query = (document.getElementById('home-suser-query')?.value || '').trim();
+    const statusEl = document.getElementById('home-suser-status');
+    const resultsEl = document.getElementById('home-suser-results');
+    const profileEl = document.getElementById('home-suser-full-profile');
+    const submitBtn = document.getElementById('home-suser-submit-btn');
+    const clearBtn = document.getElementById('home-suser-clear-btn');
+
+    if (clearBtn) clearBtn.style.display = query ? 'inline-flex' : 'none';
     if (!query) {
         if (statusEl) {
-            statusEl.textContent = '[!] Enter a username, display name, or nickname.';
+            statusEl.textContent = '[!] Enter a username, account name, nickname, or user ID.';
             statusEl.style.color = 'var(--c2)';
         }
         return;
     }
 
-    const scope = mode === 'server' ? serverId : 'all';
+    const scope = mode === 'server' ? serverId : mode;
     if (mode === 'server' && !/^\d+$/.test(scope)) {
         if (statusEl) {
             statusEl.textContent = '[!] Enter a valid numeric Discord server ID.';
@@ -567,95 +1395,38 @@ async function runGuiUserSearch() {
         return;
     }
 
-    if (submitBtn) submitBtn.disabled = true;
-    const frames = ['|', '/', '-', '\\'];
-    let tick = 0;
-    if (_suserSpinTimer) clearInterval(_suserSpinTimer);
-    if (statusEl) {
-        statusEl.style.color = 'var(--c2)';
-        statusEl.textContent = `[${frames[0]}] Searching ${scope === 'all' ? 'all servers' : 'server ' + scope} for "${query}"...`;
+    if (_homeSuserPoll) { clearTimeout(_homeSuserPoll); _homeSuserPoll = null; }
+    if (_homeSuserAbort) _homeSuserAbort.abort();
+    const ctrl = new AbortController();
+    _homeSuserAbort = ctrl;
+    if (immediate && submitBtn) submitBtn.disabled = true;
+    if (profileEl) {
+        profileEl.style.display = 'none';
+        profileEl.innerHTML = '';
     }
-    if (resultsEl) {
-        resultsEl.innerHTML = `<div style="text-align:center; padding:26px 12px; color:var(--c2); font-family:'Space Grotesk',sans-serif; font-size:12px; letter-spacing:0.08em; text-transform:uppercase;">[|] Querying Discord members...</div>`;
-    }
-    _suserSpinTimer = setInterval(() => {
-        tick++;
-        const ch = frames[tick % frames.length];
-        if (statusEl) statusEl.textContent = `[${ch}] Searching ${scope === 'all' ? 'all servers' : 'server ' + scope} for "${query}"...`;
-    }, 120);
 
-    try {
-        const res = await fetch(`/api/suser?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(query)}`);
-        const data = await res.json();
-        clearInterval(_suserSpinTimer);
-        _suserSpinTimer = null;
-
-        if (!res.ok || !data.ok) {
-            if (statusEl) {
-                statusEl.style.color = 'var(--c1)';
-                statusEl.textContent = `[!] ${data.error || 'Search failed'}`;
-            }
-            if (resultsEl) {
-                resultsEl.innerHTML = `<div style="text-align:center; padding:24px 12px; color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">${_escapeHtml(data.error || 'Search failed.')}</div>`;
-            }
-            return;
-        }
-
-        const list = Array.isArray(data.results) ? data.results : [];
-        if (statusEl) {
-            statusEl.style.color = list.length ? '#fff' : 'var(--c2)';
-            statusEl.textContent = `[*] ${data.total} match(es) in ${data.scope}${data.errors ? ` (${data.errors} error(s))` : ''}`;
-        }
-
-        if (!list.length) {
-            if (resultsEl) {
-                resultsEl.innerHTML = `<div style="text-align:center; padding:24px 12px; color:rgba(255,255,255,0.45); font-family:'Space Grotesk',sans-serif; font-size:12px;">No users matched "${_escapeHtml(query)}".</div>`;
-            }
-            return;
-        }
-
-        if (resultsEl) {
-            resultsEl.innerHTML = list.map((u, idx) => {
-                const display = u.global_name || u.username || 'Unknown';
-                const botBadge = u.bot ? '<span class="sg-tag" style="margin-left:6px; border-color:var(--c2); color:var(--c2);">BOT</span>' : '';
-                const serversHtml = (u.servers || []).map(s => {
-                    const nick = s.nick ? ` · nick: ${_escapeHtml(s.nick)}` : '';
-                    return `<span class="sg-tag">${_escapeHtml(s.name)} [${_escapeHtml(s.id)}]${nick}</span>`;
-                }).join(' ');
-                const safeId = _escapeHtml(u.id);
-                return `
-                    <div style="padding:12px 14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1); border-left:2px solid var(--c1); display:flex; flex-direction:column; gap:8px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-                            <div>
-                                <span style="font-family:'Space Grotesk',sans-serif; font-size:11px; color:rgba(255,255,255,0.4); margin-right:6px;">#${idx + 1}</span>
-                                <span style="font-family:'Space Grotesk',sans-serif; font-weight:700; font-size:14px; color:#fff;">${_escapeHtml(display)}</span>${botBadge}
-                                <span style="font-family:'Space Grotesk',sans-serif; font-size:12px; color:var(--c2); margin-left:6px;">${_escapeHtml(u.handle)}</span>
-                            </div>
-                            <button type="button" class="btn btn-ghost-dark" style="padding:4px 10px; font-size:11px;" data-copy="${safeId}" onclick="copyTextValue(this.dataset.copy, this)">COPY ID: ${safeId}</button>
-                        </div>
-                        <div style="display:flex; flex-wrap:wrap; gap:5px;">${serversHtml}</div>
-                    </div>`;
-            }).join('');
-        }
-    } catch (err) {
-        clearInterval(_suserSpinTimer);
-        _suserSpinTimer = null;
-        if (statusEl) {
-            statusEl.style.color = 'var(--c1)';
-            statusEl.textContent = `[!] Request error: ${err.message || err}`;
-        }
-        if (resultsEl) {
-            resultsEl.innerHTML = `<div style="text-align:center; padding:24px 12px; color:var(--c1); font-family:'Space Grotesk',sans-serif; font-size:12px;">${_escapeHtml(err.message || String(err))}</div>`;
-        }
-    } finally {
-        if (submitBtn) submitBtn.disabled = false;
-    }
+    await _runBackgroundSearchFlow({
+        scope,
+        query,
+        statusEl,
+        resultsEl,
+        profileEl,
+        profileTargetId: 'home-suser-full-profile',
+        submitBtn: immediate ? submitBtn : null,
+        ctrl,
+        getTimer: () => _homeSuserTimer,
+        setTimer: (v) => { _homeSuserTimer = v; },
+        getPoll: () => _homeSuserPoll,
+        setPoll: (v) => { _homeSuserPoll = v; },
+    });
 }
 
 document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-        const modal = document.getElementById('suser-modal');
-        if (modal && modal.style.display === 'flex') closeUserSearchModal();
+        const homeProf = document.getElementById('home-suser-full-profile');
+        if (homeProf && homeProf.style.display !== 'none') {
+            closeFullUserProfile('home-suser-full-profile');
+        }
     }
 });
 
@@ -822,39 +1593,39 @@ function renderConfigToInputs() {
 }
 
 function toggleSpammer() {
-    const isSpam = localConfig.spam_enabled === 'true';
-    localConfig.spam_enabled = isSpam ? 'false' : 'true';
+    const nextVal = localConfig.spam_enabled === 'true' ? 'false' : 'true';
+    localConfig.spam_enabled = nextVal;
     const switchEl = document.getElementById('spamSwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (localConfig.spam_enabled === 'true' ? ' active' : '');
-    playSound(localConfig.spam_enabled === 'true' ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ spam_enabled: nextVal });
 }
 
 function toggleSpamInfinity() {
-    const isInf = localConfig.spam_infinity === 'true';
-    localConfig.spam_infinity = isInf ? 'false' : 'true';
+    const nextVal = localConfig.spam_infinity === 'true' ? 'false' : 'true';
+    localConfig.spam_infinity = nextVal;
     const switchEl = document.getElementById('spamInfinitySwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (localConfig.spam_infinity === 'true' ? ' active' : '');
-    playSound(localConfig.spam_infinity === 'true' ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ spam_infinity: nextVal });
 }
 
 function toggleCatcher() {
-    const isCatch = localConfig.catch_enabled !== 'false';
-    localConfig.catch_enabled = isCatch ? 'false' : 'true';
+    const nextVal = localConfig.catch_enabled !== 'false' ? 'false' : 'true';
+    localConfig.catch_enabled = nextVal;
     const switchEl = document.getElementById('catchSwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (localConfig.catch_enabled === 'true' ? ' active' : '');
-    playSound(localConfig.catch_enabled === 'true' ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ catch_enabled: nextVal });
 }
 
 function toggleImageCatcher() {
-    const isImgCatch = localConfig.image_catch_enabled !== 'false';
-    localConfig.image_catch_enabled = isImgCatch ? 'false' : 'true';
+    const nextVal = localConfig.image_catch_enabled !== 'false' ? 'false' : 'true';
+    localConfig.image_catch_enabled = nextVal;
     const switchEl = document.getElementById('imageCatchSwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (localConfig.image_catch_enabled === 'true' ? ' active' : '');
-    playSound(localConfig.image_catch_enabled === 'true' ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ image_catch_enabled: nextVal });
 }
 
 function appendSystemLog(log) {
@@ -862,7 +1633,7 @@ function appendSystemLog(log) {
     if (feed) {
         const row = document.createElement('div');
         row.className = 'feed-row';
-        row.innerHTML = `<span class="feed-time" style="color:var(--c1)">[${log.time}]</span> <span class="feed-msg" style="color:rgba(255,255,255,0.7)">${log.msg}</span>`;
+        row.innerHTML = `<span class="feed-time" style="color:var(--c1)">[${_escapeHtml(log && log.time)}]</span> <span class="feed-msg" style="color:rgba(255,255,255,0.7)">${_escapeHtml(log && log.msg)}</span>`;
         feed.appendChild(row);
         feed.scrollTop = feed.scrollHeight;
     }
@@ -1046,23 +1817,40 @@ function clearHistory() {
         const ws = socket;
         if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'clear_history' }));
+        } else {
+            fetch('/api/history/clear', { method: 'POST' })
+                .then(() => {
+                    _handleLiveFrame({ type: 'history_cleared' });
+                })
+                .catch(() => {});
         }
     }
 }
 
-async function pushConfig() {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: 'update_config', data: localConfig }));
-    }
+async function pushConfig(patch = null) {
+    const payloadData = (patch && typeof patch === 'object') ? patch : localConfig;
     try {
-        await fetch('/api/config', {
+        const res = await fetch('/api/config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(localConfig)
+            body: JSON.stringify(payloadData)
         });
+        if (res.ok) {
+            const payload = await res.json();
+            if (payload && payload.config) {
+                localConfig = payload.config;
+            }
+            return true;
+        }
+        console.error("HTTP pushConfig failed:", res.status);
     } catch (e) {
         console.error("HTTP pushConfig error:", e);
     }
+    if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'update_config', data: payloadData }));
+        return true;
+    }
+    return false;
 }
 
 function saveCredentialsSettings() {
@@ -1072,26 +1860,29 @@ function saveCredentialsSettings() {
         return el ? el.value.trim() : null;
     };
 
+    const patch = {};
     const hfToken = getVal('huggingface_token');
     const hfModel = getVal('huggingface_model');
     const prefix = getVal('prefix');
 
-    if (hfToken !== null) localConfig.huggingface_token = hfToken;
-    if (hfModel !== null) localConfig.huggingface_model = hfModel;
-    if (prefix !== null) localConfig.prefix = prefix || '.';
+    if (hfToken !== null) patch.huggingface_token = hfToken;
+    if (hfModel !== null) patch.huggingface_model = hfModel;
+    if (prefix !== null) patch.prefix = prefix || '.';
 
     const spamChannel = getVal('spam_channel_id');
     const spamCustom = getVal('spam_custom_message');
     const spamCount = getVal('spam_count');
     const spamDelay = getVal('spam_delay');
 
-    if (spamChannel !== null) localConfig.spam_channel_id = spamChannel;
-    if (spamCustom !== null) localConfig.spam_custom_message = spamCustom;
-    if (spamCount !== null) localConfig.spam_count = spamCount;
-    if (spamDelay !== null) localConfig.spam_delay = spamDelay;
+    if (spamChannel !== null) patch.spam_channel_id = spamChannel;
+    if (spamCustom !== null) patch.spam_custom_message = spamCustom;
+    if (spamCount !== null) patch.spam_count = spamCount;
+    if (spamDelay !== null) patch.spam_delay = spamDelay;
 
-    pushConfig();
-    showToast('CREDENTIALS', 'Settings synchronized successfully.');
+    Object.assign(localConfig, patch);
+    pushConfig(patch).then(ok => {
+        showToast(ok ? 'CREDENTIALS' : 'ERROR', ok ? 'Settings synchronized successfully.' : 'Failed to save settings.');
+    });
 }
 
 function toggleNotifications() {
@@ -1106,56 +1897,57 @@ function toggleNotifications() {
 }
 
 function updateNotifyToggle() {
-    localConfig.notifications_enabled = notificationsEnabled ? 'true' : 'false';
+    const nextVal = notificationsEnabled ? 'true' : 'false';
+    localConfig.notifications_enabled = nextVal;
     const switchEl = document.getElementById('notifySwitch');
     if (switchEl) switchEl.className = 'toggle-switch' + (notificationsEnabled ? ' active' : '');
     playSound(notificationsEnabled ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    pushConfig({ notifications_enabled: nextVal });
 }
 
 function toggleMusicEngine() {
-    const isEnabled = localConfig.music_enabled !== 'false';
-    localConfig.music_enabled = isEnabled ? 'false' : 'true';
+    const nextVal = localConfig.music_enabled !== 'false' ? 'false' : 'true';
+    localConfig.music_enabled = nextVal;
     const switchEl = document.getElementById('musicSwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (!isEnabled ? ' active' : '');
-    playSound(!isEnabled ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ music_enabled: nextVal });
 }
 
 function toggleSnipeEngine() {
-    const isEnabled = localConfig.snipe_enabled !== 'false';
-    localConfig.snipe_enabled = isEnabled ? 'false' : 'true';
+    const nextVal = localConfig.snipe_enabled !== 'false' ? 'false' : 'true';
+    localConfig.snipe_enabled = nextVal;
     const switchEl = document.getElementById('snipeSwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (!isEnabled ? ' active' : '');
-    playSound(!isEnabled ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ snipe_enabled: nextVal });
 }
 
 function toggleAutoReplyEngine() {
-    const isEnabled = localConfig.autoreply_enabled !== 'false';
-    localConfig.autoreply_enabled = isEnabled ? 'false' : 'true';
+    const nextVal = localConfig.autoreply_enabled !== 'false' ? 'false' : 'true';
+    localConfig.autoreply_enabled = nextVal;
     const switchEl = document.getElementById('autoreplySwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (!isEnabled ? ' active' : '');
-    playSound(!isEnabled ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ autoreply_enabled: nextVal });
 }
 
 function toggleVCMusicEngine() {
-    const isEnabled = localConfig.vcmusic_enabled !== 'false';
-    localConfig.vcmusic_enabled = isEnabled ? 'false' : 'true';
+    const nextVal = localConfig.vcmusic_enabled !== 'false' ? 'false' : 'true';
+    localConfig.vcmusic_enabled = nextVal;
     const switchEl = document.getElementById('vcmusicSwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (!isEnabled ? ' active' : '');
-    playSound(!isEnabled ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ vcmusic_enabled: nextVal });
 }
 
 function toggleAFKEngine() {
-    const isEnabled = localConfig.afk_enabled === 'true';
-    localConfig.afk_enabled = isEnabled ? 'false' : 'true';
+    const nextVal = localConfig.afk_enabled === 'true' ? 'false' : 'true';
+    localConfig.afk_enabled = nextVal;
     const switchEl = document.getElementById('afkSwitch');
-    if (switchEl) switchEl.className = 'toggle-switch' + (!isEnabled ? ' active' : '');
-    playSound(!isEnabled ? 'toggle-on' : 'toggle-off');
-    pushConfig();
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ afk_enabled: nextVal });
 }
 
 function syncSettingsSwitches() {
@@ -1185,8 +1977,9 @@ function toggleRestrictSelf() {
     let configIds = [...ids];
     if (selfListenEnabled) configIds.unshift('self');
     
-    localConfig.listener_id = configIds.join(',');
-    pushConfig();
+    const nextListeners = configIds.join(',');
+    localConfig.listener_id = nextListeners;
+    pushConfig({ listener_id: nextListeners });
 }
 
 async function loadUserProfiles() {
@@ -1206,8 +1999,11 @@ async function loadUserProfiles() {
     let configIds = [...ids];
     if (selfListenEnabled) configIds.unshift('self');
     
-    localConfig.listener_id = configIds.join(',');
-    pushConfig();
+    const nextListeners = configIds.join(',');
+    if (localConfig.listener_id !== nextListeners) {
+        localConfig.listener_id = nextListeners;
+        pushConfig({ listener_id: nextListeners });
+    }
     
     if (ids.length === 0) {
         container.innerHTML = '';
@@ -1243,11 +2039,13 @@ let activeTargetInput = '';
 let activeTargetContainer = '';
 
 let activeTargetToken = '';
+let activeTargetSlot = null;
 
-async function loadDiscordServers(inputId, containerId, token = '') {
+async function loadDiscordServers(inputId, containerId, token = '', slotIdx = null) {
     activeTargetInput = inputId;
     activeTargetContainer = containerId;
     activeTargetToken = token;
+    activeTargetSlot = slotIdx;
     
     const container = document.getElementById(containerId);
     if (!container) return;
@@ -1258,6 +2056,7 @@ async function loadDiscordServers(inputId, containerId, token = '') {
     try {
         let url = '/api/discord/guilds';
         if (token) url += '?token=' + encodeURIComponent(token);
+        else if (slotIdx) url += '?slot=' + encodeURIComponent(slotIdx);
         
         const r = await fetch(url);
         if (r.ok) {
@@ -1337,6 +2136,7 @@ async function loadGuildChannels(guildId) {
     try {
         let url = `/api/discord/channels?guild_id=${guildId}`;
         if (activeTargetToken) url += '&token=' + encodeURIComponent(activeTargetToken);
+        else if (activeTargetSlot) url += '&slot=' + encodeURIComponent(activeTargetSlot);
         
         const r = await fetch(url);
         if (r.ok) {
@@ -1402,12 +2202,70 @@ function saveChannelsToConfig() {
 
 
 /* ══ DYNAMIC PROFILES LOGIC ══ */
-async function renderDynamicProfiles() {
+const _profileReqSeq = {};
+const _profileSnapshotBySlot = {};
+
+const DISCORD_STATUS_META = {
+    online: { label: 'Online', color: '#00e676' },
+    idle: { label: 'Idle', color: '#FFCC00' },
+    dnd: { label: 'Do Not Disturb', color: '#ff3333' },
+    invisible: { label: 'Invisible', color: '#747f8d' }
+};
+
+function isConfiguredToken(tok) {
+    const clean = normalizeTokenInput(tok);
+    return Boolean(clean && clean !== 'YOUR_TOKEN_HERE');
+}
+
+function getDefaultDiscordAvatar(uid) {
+    try {
+        if (uid && /^\d+$/.test(String(uid))) {
+            const idx = Number((BigInt(uid) >> 22n) % 6n);
+            return `https://cdn.discordapp.com/embed/avatars/${idx}.png`;
+        }
+    } catch (_) {}
+    return 'https://cdn.discordapp.com/embed/avatars/0.png';
+}
+
+function _renderProfileMgmtPanel(idx, profileData = null) {
+    const curStatus = (profileData && profileData.presence_status) || 'online';
+    const curCustom = (profileData && profileData.custom_status && profileData.custom_status.text) || '';
+    const curBio = (profileData && profileData.bio) || '';
+    const statusButtons = ['online', 'idle', 'dnd', 'invisible'].map(st => {
+        const meta = DISCORD_STATUS_META[st];
+        const active = curStatus === st;
+        const border = active ? meta.color : 'rgba(255,255,255,0.16)';
+        const bg = active ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.03)';
+        const txtCol = active ? '#fff' : 'rgba(255,255,255,0.7)';
+        return `<button type="button" class="btn btn-ghost-dark" style="padding:6px 10px; font-size:11px; letter-spacing:0.08em; border-color:${border}; background:${bg}; color:${txtCol}; display:inline-flex; align-items:center; gap:6px;" onclick="setAccountPresence(${idx}, '${st}')"><span style="width:8px; height:8px; border-radius:50%; background:${meta.color}; display:inline-block;"></span>${meta.label}</button>`;
+    }).join('');
+
+    return `
+        <div style="margin-bottom:15px; padding:14px 16px; background:rgba(255,255,255,0.03); border-radius:6px; border:1px solid rgba(255,255,255,0.08); font-family:'Space Grotesk', sans-serif;">
+            <span style="font-size:11px; color:rgba(255,255,255,0.65); display:block; margin-bottom:8px; text-transform:uppercase; letter-spacing:1px;">Discord Status Management</span>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px;">${statusButtons}</div>
+            <div style="display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
+                <input type="text" id="prof_custom_status_${idx}" value="${_escapeHtml(curCustom)}" placeholder="Custom status text..." style="flex:1; min-width:160px; margin-bottom:0; padding:8px 10px; font-size:12px;">
+                <button type="button" class="btn btn-secondary" style="padding:6px 12px; font-size:12px;" onclick="saveAccountCustomStatus(${idx}, false)">Set Status</button>
+                <button type="button" class="btn btn-ghost-dark" style="padding:6px 10px; font-size:12px;" onclick="saveAccountCustomStatus(${idx}, true)">Clear</button>
+            </div>
+            <div>
+                <label for="prof_bio_${idx}" style="font-size:11px; color:rgba(255,255,255,0.55); display:block; margin-bottom:4px; text-transform:uppercase; letter-spacing:0.8px;">Bio (About Me)</label>
+                <div style="display:flex; gap:8px; align-items:flex-start; flex-wrap:wrap;">
+                    <textarea id="prof_bio_${idx}" rows="2" maxlength="190" placeholder="Enter Discord bio..." style="flex:1; min-width:180px; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.12); color:#fff; padding:8px 10px; font-family:'Space Grotesk', sans-serif; font-size:12px; resize:vertical; outline:none;">${_escapeHtml(curBio)}</textarea>
+                    <button type="button" class="btn" style="padding:8px 14px; font-size:12px;" onclick="saveAccountBio(${idx})">Save Bio</button>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+async function renderDynamicProfiles(force = false) {
     const container = document.getElementById('profiles-container');
     if (!container) return;
 
     // Prevent overwriting if user is currently editing an account form
-    if (container.querySelector('[id^="edit_token_"]')) {
+    if (!force && container.querySelector('[id^="edit_token_"]')) {
         return;
     }
 
@@ -1415,12 +2273,18 @@ async function renderDynamicProfiles() {
     let accountCount = 0;
 
     const accounts = [
-        { idx: 1, token: localConfig.token, status: localConfig.token_status || 'enabled', channels: localConfig.pokemon_channel, afk: localConfig.afk_msg1 },
-        { idx: 2, token: localConfig.token2, status: localConfig.token_status2 || 'enabled', channels: localConfig.pokemon_channel2, afk: localConfig.afk_msg2 }
+        { idx: 1, token: localConfig.token, configured: Boolean(localConfig.token_configured), status: localConfig.token_status || 'enabled', channels: localConfig.pokemon_channel, afk: localConfig.afk_msg1 },
+        { idx: 2, token: localConfig.token2, configured: Boolean(localConfig.token2_configured), status: localConfig.token_status2 || 'enabled', channels: localConfig.pokemon_channel2, afk: localConfig.afk_msg2 }
     ];
 
+    const profKey = JSON.stringify(accounts);
+    if (!force && profKey === _lastRenderedProfilesKey && (container.querySelector('[id^="profile-card-"]') || container.querySelector('[onclick*="showEditAccountForm"]'))) {
+        return;
+    }
+    _lastRenderedProfilesKey = profKey;
+
     for (const acc of accounts) {
-        if (acc.token && acc.token.trim() !== '') {
+        if (isConfiguredToken(acc.token) || acc.configured) {
             accountCount++;
             
             // Profile Card View
@@ -1429,8 +2293,10 @@ async function renderDynamicProfiles() {
             let channelsHtml = '<span style="color:rgba(255,255,255,0.3); font-style:italic;">No channels selected</span>';
             if (acc.channels && acc.channels.trim() !== '') {
                 const list = acc.channels.split(',').map(s => s.trim()).filter(s => s);
-                channelsHtml = list.map(c => `<span style="display:inline-block; background:rgba(204,0,0,0.15); border:1px solid rgba(204,0,0,0.4); color:#fff; padding:3px 8px; border-radius:4px; font-size:11px; font-family:monospace; margin:2px;">#${c}</span>`).join(' ');
+                channelsHtml = list.map(c => `<span style="display:inline-block; background:rgba(204,0,0,0.15); border:1px solid rgba(204,0,0,0.4); color:#fff; padding:3px 8px; border-radius:4px; font-size:11px; font-family:monospace; margin:2px;">#${_escapeHtml(c)}</span>`).join(' ');
             }
+
+            const snap = _profileSnapshotBySlot[acc.idx] || null;
 
             html += `
             <div class="card" id="profile-card-${acc.idx}">
@@ -1452,6 +2318,8 @@ async function renderDynamicProfiles() {
                     </div>
                 </div>
 
+                <div id="prof-mgmt-${acc.idx}">${_renderProfileMgmtPanel(acc.idx, snap)}</div>
+
                 <div style="margin-bottom:15px;">
                     <span style="font-size:11px; font-family:'Space Grotesk', sans-serif; color:rgba(255,255,255,0.6); display:block; margin-bottom:6px; text-transform:uppercase; letter-spacing:1px;">Target Channels</span>
                     <div style="font-size:12px; background:rgba(0,0,0,0.5); padding:10px; border-radius:6px; border:1px solid rgba(255,255,255,0.05); min-height:40px; display:flex; flex-wrap:wrap; align-items:center; word-break:break-all;">
@@ -1468,7 +2336,7 @@ async function renderDynamicProfiles() {
     }
 
     if (accountCount < 2) {
-        const nextIdx = (accounts[0].token && accounts[0].token.trim() !== '') ? 2 : 1;
+        const nextIdx = (isConfiguredToken(accounts[0].token) || accounts[0].configured) ? 2 : 1;
         html += `
         <div class="card" style="display:flex; flex-direction:column; align-items:center; justify-content:center; border: 2px dashed rgba(255,255,255,0.2); background:transparent; cursor:pointer;" onclick="showEditAccountForm(${nextIdx}, true)">
             <div style="font-size:40px; color:rgba(255,255,255,0.5); margin-bottom:10px;">+</div>
@@ -1480,16 +2348,34 @@ async function renderDynamicProfiles() {
 
     // Fetch and inject profile data
     for (const acc of accounts) {
-        if (acc.token && acc.token.trim() !== '') {
-            fetchAndInjectProfileData(acc.token, `prof-display-${acc.idx}`);
+        if (isConfiguredToken(acc.token) || acc.configured) {
+            fetchAndInjectProfileData(acc.token, `prof-display-${acc.idx}`, acc.idx);
         }
     }
 }
 
-async function fetchAndInjectProfileData(token, containerId) {
+function normalizeTokenInput(raw) {
+    let tok = String(raw || '').trim();
+    while (tok.length >= 2 && ((tok[0] === '"' && tok[tok.length - 1] === '"') || (tok[0] === "'" && tok[tok.length - 1] === "'"))) {
+        tok = tok.slice(1, -1).trim();
+    }
+    if (tok.toLowerCase().startsWith('authorization:')) {
+        tok = tok.slice('authorization:'.length).trim();
+        while (tok.length >= 2 && ((tok[0] === '"' && tok[tok.length - 1] === '"') || (tok[0] === "'" && tok[tok.length - 1] === "'"))) {
+            tok = tok.slice(1, -1).trim();
+        }
+    }
+    return tok.replace(/[\r\n]+/g, '').trim();
+}
+
+async function fetchAndInjectProfileData(token, containerId, slotIdx = null) {
     const container = document.getElementById(containerId);
     if (!container) return;
-    if (!token || token.trim() === '' || token === 'YOUR_TOKEN_HERE') {
+    token = normalizeTokenInput(token);
+    const cfgFlagKey = slotIdx === 1 ? 'token_configured' : (slotIdx ? `token${slotIdx}_configured` : '');
+    const hasServerToken = Boolean(slotIdx && localConfig && localConfig[cfgFlagKey]);
+    const seq = (_profileReqSeq[containerId] = (_profileReqSeq[containerId] || 0) + 1);
+    if ((!token || token === 'YOUR_TOKEN_HERE') && !hasServerToken) {
         container.innerHTML = '<div style="font-size:12px; color:rgba(255,255,255,0.4); font-family:\'Space Grotesk\', sans-serif;">No Token Configured</div>';
         return;
     }
@@ -1497,35 +2383,155 @@ async function fetchAndInjectProfileData(token, containerId) {
     container.innerHTML = '<div style="font-size:12px; color:rgba(255,255,255,0.5); font-family:\'Space Grotesk\', sans-serif;">Fetching Discord Profile...</div>';
 
     try {
-        const r = await fetch(`/api/discord/me?token=${encodeURIComponent(token)}`);
-        if (r.ok) {
-            const data = await r.json();
-            if (data.id) {
-                const avatarUrl = data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png?size=128` : '/logo.png';
-                const displayName = data.global_name || data.display_name || data.username;
-                const tag = data.discriminator && data.discriminator !== '0' ? `#${data.discriminator}` : `@${data.username}`;
-                
-                container.innerHTML = `
-                <div style="display:flex; align-items:center; gap:16px; background:rgba(255,255,255,0.04); padding:14px 16px; border-radius:8px; border:1px solid rgba(255,255,255,0.1);">
-                    <div style="position:relative; flex-shrink:0;">
-                        <img src="${avatarUrl}" style="width:60px; height:60px; border-radius:50%; border:2px solid var(--c1); box-shadow:0 0 15px rgba(204,0,0,0.5); object-fit:cover; display:block;" onerror="this.src='/logo.png'">
-                        <div style="position:absolute; bottom:2px; right:2px; width:14px; height:14px; background:#00ff00; border-radius:50%; border:2px solid #0a0a0a; box-shadow:0 0 8px #00ff00;" title="Online"></div>
-                    </div>
-                    <div style="overflow:hidden;">
-                        <div style="font-family:'Bebas Neue', sans-serif; font-size:22px; letter-spacing:1px; color:#fff; line-height:1.1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${displayName}</div>
-                        <div style="font-family:'Space Grotesk', sans-serif; font-size:12px; color:var(--c2); margin-top:2px;">${tag}</div>
-                        <div style="font-family:'Space Grotesk', sans-serif; font-size:11px; color:rgba(255,255,255,0.4); margin-top:3px;">ID: <span style="font-family:monospace; color:rgba(255,255,255,0.7);">${data.id}</span></div>
-                    </div>
-                </div>`;
-            } else {
-                container.innerHTML = `<div style="font-size:12px; color:#ff3333; font-family:'Space Grotesk', sans-serif;">Invalid Discord Token (${data.error || 'Check Token'})</div>`;
+        const meUrl = (token && token !== 'YOUR_TOKEN_HERE')
+            ? `/api/discord/me?token=${encodeURIComponent(token)}`
+            : `/api/discord/me?slot=${encodeURIComponent(slotIdx)}`;
+        const r = await fetch(meUrl);
+        let data = {};
+        try {
+            data = await r.json();
+        } catch (_) {
+            data = {};
+        }
+        if (_profileReqSeq[containerId] !== seq) return;
+        const liveContainer = document.getElementById(containerId);
+        if (!liveContainer) return;
+
+        if (r.ok && data.id) {
+            if (slotIdx !== null) {
+                _profileSnapshotBySlot[slotIdx] = data;
+                const mgmtEl = document.getElementById(`prof-mgmt-${slotIdx}`);
+                if (mgmtEl) {
+                    const activeEl = document.activeElement;
+                    const isEditingMgmt = activeEl && mgmtEl.contains(activeEl);
+                    if (!isEditingMgmt) {
+                        mgmtEl.innerHTML = _renderProfileMgmtPanel(slotIdx, data);
+                    }
+                }
             }
+
+            const defaultAv = getDefaultDiscordAvatar(data.id);
+            const avExt = String(data.avatar || '').startsWith('a_') ? 'gif' : 'png';
+            const rawAvatarUrl = data.avatar_url || (data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.${avExt}?size=128` : defaultAv);
+            const avatarUrl = _escapeHtml(rawAvatarUrl);
+            const displayName = _escapeHtml(data.global_name || data.display_name || data.username);
+            const tag = _escapeHtml(data.discriminator && data.discriminator !== '0' ? `#${data.discriminator}` : `@${data.username}`);
+            const safeId = _escapeHtml(data.id);
+
+            const stKey = String(data.presence_status || 'online').toLowerCase();
+            const stMeta = DISCORD_STATUS_META[stKey] || DISCORD_STATUS_META.online;
+            const customText = data.custom_status && data.custom_status.text ? _escapeHtml(data.custom_status.text) : '';
+            const customEmoji = data.custom_status && data.custom_status.emoji_name ? _escapeHtml(data.custom_status.emoji_name) + ' ' : '';
+            const bioHtml = data.bio
+                ? _escapeHtml(data.bio).replace(/\n/g, '<br>')
+                : '<span style="color:rgba(255,255,255,0.35); font-style:italic;">No bio set</span>';
+
+            let bannerHeader = '';
+            const safeBanner = _safeHttpsUrl(data.banner_url);
+            const safeAccent = _safeHexColor(data.accent_color_hex);
+            if (safeBanner) {
+                bannerHeader = `<div style="height:64px; border-radius:6px 6px 0 0; overflow:hidden; background:#111; border-bottom:1px solid rgba(255,255,255,0.08);"><img src="${_escapeHtml(safeBanner)}" alt="Profile Banner" style="width:100%; height:100%; object-fit:cover; display:block;" onerror="this.parentElement.remove()"></div>`;
+            } else if (safeAccent) {
+                bannerHeader = `<div style="height:18px; border-radius:6px 6px 0 0; background:${safeAccent}; opacity:0.85;"></div>`;
+            }
+
+            liveContainer.innerHTML = `
+            <div style="background:rgba(255,255,255,0.04); border-radius:8px; border:1px solid rgba(255,255,255,0.1); overflow:hidden;">
+                ${bannerHeader}
+                <div style="padding:14px 16px;">
+                    <div style="display:flex; align-items:center; gap:16px;">
+                        <div style="position:relative; flex-shrink:0;">
+                            <img src="${avatarUrl}" style="width:62px; height:62px; border-radius:50%; border:2px solid var(--c1); box-shadow:0 0 15px rgba(204,0,0,0.45); object-fit:cover; display:block;" onerror="this.onerror=null;this.src='${defaultAv}'">
+                            <div style="position:absolute; bottom:2px; right:2px; width:14px; height:14px; background:${stMeta.color}; border-radius:50%; border:2px solid #0a0a0a; box-shadow:0 0 8px ${stMeta.color};" title="${_escapeHtml(stMeta.label)}"></div>
+                        </div>
+                        <div style="overflow:hidden; flex:1;">
+                            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                <div style="font-family:'Bebas Neue', sans-serif; font-size:22px; letter-spacing:1px; color:#fff; line-height:1.1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${displayName}</div>
+                                <span style="font-family:'Space Grotesk', sans-serif; font-size:10px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; padding:2px 7px; border-radius:3px; border:1px solid ${stMeta.color}; color:${stMeta.color};">${_escapeHtml(stMeta.label)}</span>
+                            </div>
+                            <div style="font-family:'Space Grotesk', sans-serif; font-size:12px; color:var(--c2); margin-top:2px;">${tag}</div>
+                            ${customText ? `<div style="font-family:'Space Grotesk', sans-serif; font-size:11px; color:rgba(255,255,255,0.8); margin-top:3px;">${customEmoji}${customText}</div>` : ''}
+                            <div style="font-family:'Space Grotesk', sans-serif; font-size:11px; color:rgba(255,255,255,0.4); margin-top:3px;">ID: <span style="font-family:monospace; color:rgba(255,255,255,0.7);">${safeId}</span></div>
+                        </div>
+                    </div>
+                    <div style="margin-top:12px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.08); font-family:'Space Grotesk', sans-serif;">
+                        <div style="font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color:rgba(255,255,255,0.45); margin-bottom:4px;">About Me</div>
+                        <div style="font-size:12px; color:rgba(255,255,255,0.86); line-height:1.45; word-break:break-word;">${bioHtml}</div>
+                    </div>
+                </div>
+            </div>`;
         } else {
-            container.innerHTML = '<div style="font-size:12px; color:#ff3333; font-family:\'Space Grotesk\', sans-serif;">Failed to connect to Discord API.</div>';
+            const errMsg = _escapeHtml(data.error || `HTTP ${r.status}`);
+            const editHint = slotIdx !== null
+                ? `<div style="margin-top:6px; font-size:11px; color:rgba(255,255,255,0.6);">Token rejected by Discord. Click <strong>Edit Account</strong> to paste a fresh active Discord user token.</div>`
+                : '';
+            liveContainer.innerHTML = `<div style="font-size:12px; color:#ff3333; font-family:'Space Grotesk', sans-serif; background:rgba(255,51,51,0.08); border:1px solid rgba(255,51,51,0.25); padding:10px 12px; border-radius:6px;">Invalid Discord Token (${errMsg})${editHint}</div>`;
         }
     } catch (e) {
-        container.innerHTML = `<div style="font-size:12px; color:#ff3333; font-family:'Space Grotesk', sans-serif;">Error loading profile: ${e.message || e}</div>`;
+        if (_profileReqSeq[containerId] !== seq) return;
+        const liveContainer = document.getElementById(containerId);
+        if (liveContainer) {
+            liveContainer.innerHTML = `<div style="font-size:12px; color:#ff3333; font-family:'Space Grotesk', sans-serif;">Error loading profile: ${_escapeHtml(e.message || e)}</div>`;
+        }
     }
+}
+
+async function _postDiscordProfileUpdate(slotIdx, payload, successMsg) {
+    try {
+        const res = await fetch('/api/discord/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ slot: slotIdx, ...payload })
+        });
+        let data = {};
+        try {
+            data = await res.json();
+        } catch (_) {}
+        if (!res.ok || !data.ok) {
+            showToast('ERROR', data.error || `Profile update failed (HTTP ${res.status}).`);
+            return false;
+        }
+        showToast('UPDATED', successMsg);
+        const tKey = slotIdx === 1 ? 'token' : 'token2';
+        const cfgKey = slotIdx === 1 ? 'token_configured' : `token${slotIdx}_configured`;
+        if (localConfig[tKey] || localConfig[cfgKey]) {
+            fetchAndInjectProfileData(localConfig[tKey] || '', `prof-display-${slotIdx}`, slotIdx);
+        }
+        return true;
+    } catch (e) {
+        showToast('ERROR', e.message || String(e));
+        return false;
+    }
+}
+
+async function setAccountPresence(slotIdx, status) {
+    playSound('click');
+    await _postDiscordProfileUpdate(slotIdx, { status }, `Discord status set to ${status.toUpperCase()}.`);
+}
+
+async function saveAccountCustomStatus(slotIdx, clear = false) {
+    playSound('click');
+    const input = document.getElementById(`prof_custom_status_${slotIdx}`);
+    const text = clear ? '' : (input ? input.value.trim() : '');
+    if (clear && input) input.value = '';
+    const snap = _profileSnapshotBySlot[slotIdx] || {};
+    const payload = { custom_status: text };
+    if (snap.presence_status) payload.status = snap.presence_status;
+    if (!clear && snap.custom_status && snap.custom_status.emoji_name) {
+        payload.custom_emoji = snap.custom_status.emoji_name;
+    }
+    await _postDiscordProfileUpdate(
+        slotIdx,
+        payload,
+        clear ? 'Custom status cleared.' : 'Custom status updated.'
+    );
+}
+
+async function saveAccountBio(slotIdx) {
+    playSound('click');
+    const input = document.getElementById(`prof_bio_${slotIdx}`);
+    const bio = input ? input.value : '';
+    await _postDiscordProfileUpdate(slotIdx, { bio }, 'Discord bio updated.');
 }
 
 
@@ -1533,9 +2539,14 @@ function showEditAccountForm(idx, isNew = false) {
     playSound('click');
     const container = document.getElementById('profiles-container');
     const tKey = idx === 1 ? 'token' : 'token2';
+    const cfgKey = idx === 1 ? 'token_configured' : `token${idx}_configured`;
     const cKey = idx === 1 ? 'pokemon_channel' : 'pokemon_channel2';
     
-    const currentToken = isNew ? '' : (localConfig[tKey] || '');
+    const currentToken = isNew ? '' : normalizeTokenInput(localConfig[tKey] || '');
+    const hasServerToken = !isNew && Boolean(localConfig[cfgKey]);
+    const tokenPlaceholder = hasServerToken && !currentToken
+        ? 'Token configured on server (paste new token to replace)'
+        : 'Paste Discord user token here';
     const currentChannels = isNew ? '' : (localConfig[cKey] || '');
 
     const html = `
@@ -1545,9 +2556,9 @@ function showEditAccountForm(idx, isNew = false) {
         <h3 style="color:${idx === 1 ? 'var(--c1)' : 'var(--c2)'};">${isNew ? 'Add' : 'Edit'} Account ${idx}</h3>
         
         <div class="form-group">
-            <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:rgba(255,255,255,0.7);">Discord Token</label>
+            <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:rgba(255,255,255,0.7);">Discord User Token</label>
             <div style="display:flex; gap:10px;">
-                <input type="text" id="edit_token_${idx}" value="${currentToken}" placeholder="Paste Discord token here" oninput="debouncedPreviewAccount(${idx})" style="flex:1;">
+                <input type="text" id="edit_token_${idx}" value="${_escapeHtml(currentToken)}" placeholder="${tokenPlaceholder}" oninput="debouncedPreviewAccount(${idx})" style="flex:1;">
                 <button type="button" class="btn btn-ghost-dark" style="white-space:nowrap;" onclick="previewEditAccountProfile(${idx})">Load Profile</button>
             </div>
         </div>
@@ -1556,20 +2567,20 @@ function showEditAccountForm(idx, isNew = false) {
 
         <div class="form-group" style="margin-top:20px;">
             <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:rgba(255,255,255,0.7);">Target Channels</label>
-            <input type="text" id="edit_channels_${idx}" value="${currentChannels}" placeholder="Selected Channel IDs (comma separated)">
+            <input type="text" id="edit_channels_${idx}" value="${_escapeHtml(currentChannels)}" placeholder="Selected Channel IDs (comma separated)">
             <button type="button" class="btn btn-ghost-dark" style="width:100%; margin-top:10px;" onclick="loadDiscordServersForEdit(${idx})">Fetch Servers & Channels</button>
             <div id="edit_servers_container_${idx}" style="margin-top:10px; max-height:250px; overflow-y:auto; border:1px solid rgba(255,255,255,0.1); padding:10px; border-radius:4px; display:none; flex-direction:column; gap:10px;"></div>
         </div>
 
         <div style="display:flex; gap:15px; margin-top:25px;">
-            <button type="button" class="btn" style="flex:1;" onclick="saveAccountForm(${idx})">Save &amp; Sync Account</button>
-            <button type="button" class="btn btn-ghost-dark" style="flex:1;" onclick="renderDynamicProfiles()">Cancel</button>
+            <button type="button" class="btn" style="flex:1;" onclick="saveAccountForm(${idx}, ${Boolean(isNew)})">Save &amp; Sync Account</button>
+            <button type="button" class="btn btn-ghost-dark" style="flex:1;" onclick="renderDynamicProfiles(true)">Cancel</button>
         </div>
     </div>`;
 
     container.innerHTML = html;
-    if (currentToken && currentToken.trim()) {
-        fetchAndInjectProfileData(currentToken.trim(), `edit_profile_preview_${idx}`);
+    if ((currentToken && currentToken.trim()) || hasServerToken) {
+        fetchAndInjectProfileData(currentToken.trim(), `edit_profile_preview_${idx}`, idx);
     }
 }
 
@@ -1581,61 +2592,88 @@ function debouncedPreviewAccount(idx) {
 
 function previewEditAccountProfile(idx) {
     const tokenInput = document.getElementById(`edit_token_${idx}`);
-    const val = tokenInput ? tokenInput.value.trim() : '';
-    fetchAndInjectProfileData(val, `edit_profile_preview_${idx}`);
+    const val = normalizeTokenInput(tokenInput ? tokenInput.value : '');
+    if (tokenInput && tokenInput.value !== val) {
+        tokenInput.value = val;
+    }
+    fetchAndInjectProfileData(val, `edit_profile_preview_${idx}`, idx);
 }
 
 function loadDiscordServersForEdit(idx) {
     const tokenInput = document.getElementById(`edit_token_${idx}`);
-    if (!tokenInput || !tokenInput.value.trim()) {
+    const val = normalizeTokenInput(tokenInput ? tokenInput.value : '');
+    const cfgKey = idx === 1 ? 'token_configured' : `token${idx}_configured`;
+    const hasServerToken = Boolean(localConfig && localConfig[cfgKey]);
+    if (tokenInput && tokenInput.value !== val) {
+        tokenInput.value = val;
+    }
+    if (!val && !hasServerToken) {
         showToast('ERROR', 'Please enter a token first.');
         return;
     }
-    loadDiscordServers(`edit_channels_${idx}`, `edit_servers_container_${idx}`, tokenInput.value.trim());
+    loadDiscordServers(`edit_channels_${idx}`, `edit_servers_container_${idx}`, val, idx);
 }
 
-async function saveAccountForm(idx) {
+async function saveAccountForm(idx, isNew = false) {
     playSound('click');
     const tKey = idx === 1 ? 'token' : 'token2';
+    const cfgKey = idx === 1 ? 'token_configured' : `token${idx}_configured`;
     const cKey = idx === 1 ? 'pokemon_channel' : 'pokemon_channel2';
     const sKey = idx === 1 ? 'token_status' : 'token_status2';
 
-    const tokenVal = document.getElementById(`edit_token_${idx}`).value.trim();
+    const tokenInput = document.getElementById(`edit_token_${idx}`);
+    const tokenVal = normalizeTokenInput(tokenInput ? tokenInput.value : '');
+    if (tokenInput) tokenInput.value = tokenVal;
     const channelsVal = document.getElementById(`edit_channels_${idx}`).value.trim();
+    const keepExistingToken = !tokenVal && !isNew && Boolean(localConfig[cfgKey]);
 
-    if (!tokenVal) {
+    if (!tokenVal && !keepExistingToken) {
         showToast('ERROR', 'Token cannot be empty.');
         return;
     }
     
     const otherTKey = idx === 1 ? 'token2' : 'token';
-    if (localConfig[otherTKey] === tokenVal) {
+    if (tokenVal && normalizeTokenInput(localConfig[otherTKey] || '') === tokenVal) {
         showToast('ERROR', 'This token is already added to another account.');
         return;
     }
 
-    localConfig[tKey] = tokenVal;
+    const nextStatus = localConfig[sKey] || 'enabled';
+    const patch = { [cKey]: channelsVal, [sKey]: nextStatus };
+    if (tokenVal) patch[tKey] = tokenVal;
+    const ok = await pushConfig(patch);
+    if (!ok) {
+        showToast('ERROR', 'Failed to save account configuration.');
+        return;
+    }
+    delete _profileSnapshotBySlot[idx];
+    if (tokenVal) {
+        localConfig[tKey] = tokenVal;
+        localConfig[cfgKey] = true;
+    }
     localConfig[cKey] = channelsVal;
-    
-    // Ensure status is enabled by default for new accounts
-    if (!localConfig[sKey]) localConfig[sKey] = 'enabled';
-
-    await pushConfig();
-    showToast('SAVED', `Account ${idx} synced to config & Supabase.`);
+    localConfig[sKey] = nextStatus;
+    showToast('SAVED', `Account ${idx} synced to config & engine.`);
     
     // Clear edit form and return to cards view
+    _lastRenderedProfilesKey = '';
     const container = document.getElementById('profiles-container');
     if (container) container.innerHTML = '';
-    renderDynamicProfiles();
+    renderDynamicProfiles(true);
 }
 
 async function toggleAccountStatus(idx) {
     const sKey = idx === 1 ? 'token_status' : 'token_status2';
     const current = localConfig[sKey] || 'enabled';
-    localConfig[sKey] = current === 'enabled' ? 'disabled' : 'enabled';
+    const nextVal = current === 'enabled' ? 'disabled' : 'enabled';
     
-    playSound(localConfig[sKey] === 'enabled' ? 'toggle-on' : 'toggle-off');
-    await pushConfig();
+    playSound(nextVal === 'enabled' ? 'toggle-on' : 'toggle-off');
+    const ok = await pushConfig({ [sKey]: nextVal });
+    if (!ok) {
+        showToast('ERROR', 'Failed to update engine status.');
+        return;
+    }
+    localConfig[sKey] = nextVal;
     renderDynamicProfiles();
 }
 
@@ -1647,14 +2685,21 @@ async function deleteAccount(idx) {
         const aKey = idx === 1 ? 'afk_msg1' : 'afk_msg2';
         const sKey = idx === 1 ? 'token_status' : 'token_status2';
 
+        const ok = await pushConfig({ [tKey]: '', [cKey]: '', [aKey]: '', [sKey]: '' });
+        if (!ok) {
+            showToast('ERROR', 'Failed to delete account.');
+            return;
+        }
+        delete _profileSnapshotBySlot[idx];
+        const cfgKey = idx === 1 ? 'token_configured' : `token${idx}_configured`;
         localConfig[tKey] = '';
+        localConfig[cfgKey] = false;
         localConfig[cKey] = '';
         localConfig[aKey] = '';
         localConfig[sKey] = '';
-
-        await pushConfig();
+        _lastRenderedProfilesKey = '';
         showToast('DELETED', `Account ${idx} removed.`);
-        setTimeout(renderDynamicProfiles, 100);
+        setTimeout(() => renderDynamicProfiles(true), 100);
     }
 }
 
@@ -1825,14 +2870,16 @@ window.addEventListener('load', () => {
     } catch (e) {}
 
     connectWebSocket();
+    loadHomeSearchGuilds();
+    setTimeout(refreshNavAccountWidget, 250);
 
     // Attach dynamic form listeners if present
     document.querySelectorAll('input[type="text"], input[type="password"], select').forEach(input => {
         input.addEventListener('change', () => {
             const id = input.id;
-            if (id && !id.startsWith('react') && id !== 'searchPokemon' && !id.startsWith('edit_') && !input.closest('#profiles-container')) {
+            if (id && !id.startsWith('react') && id !== 'searchPokemon' && !id.startsWith('edit_') && !input.closest('#profiles-container') && !input.closest('#afk-hero-box') && !input.closest('#home-suser-section')) {
                 localConfig[id] = input.value;
-                pushConfig();
+                pushConfig({ [id]: input.value });
             }
         });
     });

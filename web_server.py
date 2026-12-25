@@ -1,12 +1,16 @@
-import os
-import json
-import time
 import asyncio
+import base64
+import hashlib
+import hmac
 import http.server
-import socketserver
+import json
+import os
+import queue
 import threading
+import time
 import webbrowser
-from utils import read_config, write_config
+from urllib.parse import parse_qs, unquote, urlparse
+from utils import is_token_key, normalize_token, read_config, write_config
 
 # SIGNATURE: DEPLOYED_BY_RAYZIEN_SECURE_HASH_8F3B92
 
@@ -14,6 +18,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 INDEX_FILE = os.path.join(BASE_DIR, "pages", "index.html")
 
 WS_CLIENTS = set()
+_ACTIVE_WS_PORT = 0
+SSE_CLIENTS = set()
+_SSE_LOCK = threading.Lock()
 LOGS = []
 ACCOUNTS_STATE = {"connected": 0, "configured": 0, "accounts": []}
 MEDIA_STATE = {"status": "IDLE", "active": 0, "failed": 0, "last_title": ""}
@@ -21,6 +28,42 @@ _MEDIA_LOCK = threading.Lock()
 CMD_ACTIVITY = {"status": "IDLE", "current": "", "author": "", "time": "", "history": []}
 _CMD_LOCK = threading.Lock()
 HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
+_DISCORD_RESP_CACHE = {}  # (tok_hash, cache_key) -> (ts, payload)
+_DISCORD_CACHE_LOCK = threading.RLock()
+_DISCORD_CACHE_TTL = 45.0
+
+
+def _tok_cache_id(token):
+    return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _get_discord_cache(token, cache_key, ttl=_DISCORD_CACHE_TTL):
+    k = (_tok_cache_id(token), str(cache_key))
+    with _DISCORD_CACHE_LOCK:
+        entry = _DISCORD_RESP_CACHE.get(k)
+        if entry and (time.time() - entry[0]) < ttl:
+            return entry[1]
+    return None
+
+
+def _set_discord_cache(token, cache_key, payload):
+    k = (_tok_cache_id(token), str(cache_key))
+    with _DISCORD_CACHE_LOCK:
+        if len(_DISCORD_RESP_CACHE) > 200:
+            oldest = sorted(_DISCORD_RESP_CACHE.items(), key=lambda kv: kv[1][0])[:80]
+            for ok, _ in oldest:
+                _DISCORD_RESP_CACHE.pop(ok, None)
+        _DISCORD_RESP_CACHE[k] = (time.time(), payload)
+
+
+def _invalidate_discord_cache(token=None):
+    with _DISCORD_CACHE_LOCK:
+        if token is None:
+            _DISCORD_RESP_CACHE.clear()
+        else:
+            th = _tok_cache_id(token)
+            for k in [k for k in _DISCORD_RESP_CACHE if k[0] == th]:
+                _DISCORD_RESP_CACHE.pop(k, None)
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -54,6 +97,224 @@ def save_history():
 STRUCTURED_LOGS = load_history()
 
 _loop = None
+_CONFIG_CHANGE_CALLBACK = None
+_PRESENCE_UPDATE_CALLBACK = None
+_GATEWAY_SEARCH_CALLBACK = None
+_DISCORD_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+_VALID_PRESENCE_STATUSES = ("online", "idle", "dnd", "invisible")
+
+
+def set_config_change_callback(cb):
+    """Registers a callback invoked after config changes via HTTP or WebSocket."""
+    global _CONFIG_CHANGE_CALLBACK
+    _CONFIG_CHANGE_CALLBACK = cb
+
+
+def set_presence_update_callback(cb):
+    """Registers a callback to push live Gateway presence updates (token, status, custom_text, emoji)."""
+    global _PRESENCE_UPDATE_CALLBACK
+    _PRESENCE_UPDATE_CALLBACK = cb
+
+
+def set_gateway_search_callback(cb):
+    """Registers a callback returning cached/OP-8 guild members: cb(token, guild_ids, query) -> [(gid, gname, members)]."""
+    global _GATEWAY_SEARCH_CALLBACK
+    _GATEWAY_SEARCH_CALLBACK = cb
+
+
+def _notify_config_change(cfg):
+    cb = _CONFIG_CHANGE_CALLBACK
+    if cb:
+        try:
+            cb(cfg)
+        except Exception as e:
+            print(f"[STORMGOD] Config change callback error: {e}")
+
+
+def _notify_presence_update(token, status, custom_text, emoji=""):
+    cb = _PRESENCE_UPDATE_CALLBACK
+    if cb:
+        try:
+            cb(token, status, custom_text, emoji)
+        except Exception as e:
+            print(f"[STORMGOD] Presence callback error: {e}")
+
+
+def _normalize_config_updates(data):
+    cleaned = {}
+    for k, v in (data or {}).items():
+        if isinstance(k, str) and k.endswith("_configured"):
+            continue
+        if is_token_key(k):
+            cleaned[k] = normalize_token(v if isinstance(v, str) else "")
+        elif isinstance(v, (dict, list)):
+            cleaned[k] = json.dumps(v)
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
+def _is_dashboard_authorized(auth_header):
+    expected = (os.environ.get("DASHBOARD_PASSWORD") or "").strip()
+    if not expected:
+        return True
+    auth_hdr = (auth_header or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        supplied = auth_hdr[7:].strip()
+        return hmac.compare_digest(supplied, expected)
+    if auth_hdr.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8", errors="ignore")
+            supplied = decoded.split(":", 1)[1] if ":" in decoded else decoded
+            return hmac.compare_digest(supplied, expected)
+        except Exception:
+            return False
+    return False
+
+
+def _first_configured_token(cfg):
+    ordered = sorted(
+        (k for k in (cfg or {}) if is_token_key(k)),
+        key=lambda k: (0 if k == "token" else 1, int(k[5:]) if k[5:].isdigit() else 999, k),
+    )
+    for key in ordered:
+        tok = normalize_token(cfg.get(key) if isinstance(cfg.get(key), str) else "")
+        if tok and tok != "YOUR_TOKEN_HERE":
+            return tok
+    return ""
+
+
+def _resolve_request_token(qs, fallback_to_saved=True):
+    if "token" in qs:
+        return normalize_token(qs.get("token", [""])[0])
+    if "slot" in qs:
+        slot_str = (qs.get("slot", [""])[0] or "").strip()
+        if slot_str.isdigit():
+            slot_num = int(slot_str)
+            t_key = "token" if slot_num == 1 else f"token{slot_num}"
+            cfg = read_config()
+            return normalize_token(cfg.get(t_key) if isinstance(cfg.get(t_key), str) else "")
+        return ""
+    if not fallback_to_saved:
+        return ""
+    return _first_configured_token(read_config())
+
+
+def _should_redact_tokens():
+    return (
+        os.environ.get("RENDER", "").strip().lower() == "true"
+        or os.environ.get("REDACT_API_TOKENS", "").strip() == "1"
+    )
+
+
+def _redact_config_for_client(cfg):
+    out = dict(cfg or {})
+    redact = _should_redact_tokens()
+    for k in list(out.keys()):
+        if is_token_key(k):
+            tok = normalize_token(out.get(k) if isinstance(out.get(k), str) else "")
+            out[f"{k}_configured"] = bool(tok and tok != "YOUR_TOKEN_HERE")
+            if redact:
+                out[k] = ""
+    return out
+
+
+def _discord_headers(token):
+    return {"Authorization": token, "User-Agent": _DISCORD_UA}
+
+
+def _format_discord_error(resp):
+    detail = ""
+    code = None
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            if payload.get("message"):
+                detail = str(payload["message"])
+            if payload.get("code") not in (None, 0, "0"):
+                code = payload.get("code")
+    except Exception:
+        text = (getattr(resp, "text", "") or "").strip()
+        if text:
+            detail = text[:160]
+    if detail and code is not None:
+        return f"Discord API error {resp.status_code}: {detail} (code {code})"
+    if detail:
+        return f"Discord API error {resp.status_code}: {detail}"
+    return f"Discord API error {resp.status_code}"
+
+
+def _build_avatar_url(uid, avatar_hash):
+    uid_str = str(uid or "")
+    av = str(avatar_hash or "")
+    if uid_str and av:
+        ext = "gif" if av.startswith("a_") else "png"
+        return f"https://cdn.discordapp.com/avatars/{uid_str}/{av}.{ext}?size=128"
+    if uid_str.isdigit():
+        return f"https://cdn.discordapp.com/embed/avatars/{(int(uid_str) >> 22) % 6}.png"
+    return "https://cdn.discordapp.com/embed/avatars/0.png"
+
+
+def _build_banner_url(uid, banner_hash):
+    uid_str = str(uid or "")
+    bn = str(banner_hash or "")
+    if uid_str and bn:
+        ext = "gif" if bn.startswith("a_") else "png"
+        return f"https://cdn.discordapp.com/banners/{uid_str}/{bn}.{ext}?size=600"
+    return ""
+
+
+def _enrich_user_profile(token, user_data):
+    import requests
+    enriched = dict(user_data or {})
+    uid = str(enriched.get("id", ""))
+    headers = _discord_headers(token)
+
+    enriched["avatar_url"] = _build_avatar_url(uid, enriched.get("avatar"))
+    if not enriched.get("banner_url"):
+        enriched["banner_url"] = _build_banner_url(uid, enriched.get("banner"))
+
+    accent_int = enriched.get("accent_color")
+    if not enriched.get("banner_color") and isinstance(accent_int, int):
+        enriched["accent_color_hex"] = f"#{accent_int:06x}"
+    else:
+        enriched["accent_color_hex"] = str(enriched.get("banner_color") or "")
+
+    enriched.setdefault("bio", "")
+    enriched.setdefault("presence_status", "online")
+    enriched.setdefault("custom_status", None)
+
+    try:
+        sr = requests.get("https://discord.com/api/v9/users/@me/settings", headers=headers, timeout=4)
+        if sr.status_code == 200:
+            sdata = sr.json() or {}
+            if sdata.get("status") in _VALID_PRESENCE_STATUSES:
+                enriched["presence_status"] = sdata["status"]
+            if "custom_status" in sdata:
+                enriched["custom_status"] = sdata.get("custom_status")
+    except Exception:
+        pass
+
+    if not enriched.get("bio") and uid.isdigit():
+        try:
+            pr = requests.get(
+                f"https://discord.com/api/v9/users/{uid}/profile?with_mutual_guilds=false",
+                headers=headers,
+                timeout=4,
+            )
+            if pr.status_code == 200:
+                pdata = pr.json() or {}
+                up = pdata.get("user_profile") or {}
+                if up.get("bio"):
+                    enriched["bio"] = str(up["bio"])
+                if not enriched.get("banner_url") and up.get("banner"):
+                    enriched["banner_url"] = _build_banner_url(uid, up["banner"])
+                if not enriched.get("accent_color_hex") and isinstance(up.get("accent_color"), int):
+                    enriched["accent_color_hex"] = f"#{up['accent_color']:06x}"
+        except Exception:
+            pass
+
+    return enriched
 
 def get_sf_time_str():
     from datetime import datetime, timezone, timedelta
@@ -100,11 +361,14 @@ def broadcast_engine_state(state, image_url=""):
 
 def set_accounts_status(connected, configured, accounts=None):
     global ACCOUNTS_STATE
-    ACCOUNTS_STATE = {
+    next_state = {
         "connected": int(connected),
         "configured": int(configured),
         "accounts": list(accounts or []),
     }
+    if next_state == ACCOUNTS_STATE:
+        return
+    ACCOUNTS_STATE = next_state
     _broadcast(json.dumps({"type": "accounts_status", "data": ACCOUNTS_STATE}))
 
 def _count_media_files(subdir):
@@ -202,10 +466,9 @@ def record_command_event(command, author="", status="PROCESSING"):
 
 def broadcast_balance(coins):
     try:
-        config = read_config()
-        config["credits_balance"] = str(coins)
-        write_config(config)
-    except: pass
+        write_config({"credits_balance": str(coins)})
+    except Exception:
+        pass
     _broadcast(json.dumps({"type": "balance_update", "data": str(coins)}))
 
 def _broadcast(message):
@@ -215,6 +478,27 @@ def _broadcast(message):
             asyncio.run_coroutine_threadsafe(_async_broadcast(message), _loop)
         except Exception:
             pass
+    with _SSE_LOCK:
+        queues = list(SSE_CLIENTS)
+    for q in queues:
+        try:
+            q.put_nowait(message)
+        except queue.Full:
+            pass
+
+
+def _build_state_snapshot():
+    cfg = _redact_config_for_client(read_config())
+    return {
+        "config": cfg,
+        "logs": LOGS[-50:],
+        "structured_logs": STRUCTURED_LOGS[:200],
+        "credits_balance": cfg.get("credits_balance", "0"),
+        "accounts": ACCOUNTS_STATE,
+        "media": get_media_stats(),
+        "cmd_activity": get_cmd_activity(),
+        "ws_port": _ACTIVE_WS_PORT,
+    }
 
 async def _async_broadcast(message):
     global WS_CLIENTS
@@ -229,15 +513,28 @@ async def _async_broadcast(message):
 
 async def _ws_handler(websocket):
     global WS_CLIENTS
+    req_hdrs = getattr(getattr(websocket, "request", None), "headers", None)
+    if req_hdrs is None:
+        req_hdrs = getattr(websocket, "request_headers", {}) or {}
+    auth_hdr = ""
+    if hasattr(req_hdrs, "get"):
+        auth_hdr = req_hdrs.get("Authorization") or req_hdrs.get("authorization") or ""
+    if not _is_dashboard_authorized(auth_hdr):
+        try:
+            await websocket.close(4001, "Unauthorized")
+        except Exception:
+            pass
+        return
+
     WS_CLIENTS.add(websocket)
     add_log("Dashboard client connected. STORM GOD (v5.0.0)")
     add_log("⭐ Support STORMGOD development! Check Premium (/pages/premium.html)")
     try:
-        config = read_config()
-        await websocket.send(json.dumps({"type": "config", "data": config}))
+        safe_config = _redact_config_for_client(read_config())
+        await websocket.send(json.dumps({"type": "config", "data": safe_config}))
         await websocket.send(json.dumps({"type": "logs", "data": LOGS[-50:]}))
         await websocket.send(json.dumps({"type": "structured_logs", "data": STRUCTURED_LOGS}))
-        await websocket.send(json.dumps({"type": "balance_update", "data": config.get("credits_balance", "0")}))
+        await websocket.send(json.dumps({"type": "balance_update", "data": safe_config.get("credits_balance", "0")}))
         await websocket.send(json.dumps({"type": "accounts_status", "data": ACCOUNTS_STATE}))
         await websocket.send(json.dumps({"type": "media_stats", "data": get_media_stats()}))
         await websocket.send(json.dumps({"type": "cmd_activity", "data": get_cmd_activity()}))
@@ -245,22 +542,36 @@ async def _ws_handler(websocket):
         async for message in websocket:
             try:
                 msg = json.loads(message)
+                if not isinstance(msg, dict):
+                    continue
                 msg_type = msg.get("type")
 
                 if msg_type == "update_config":
-                    config = read_config()
-                    config.update(msg.get("data", {}))
-                    write_config(config)
-                    add_log(f"Config updated: {list(msg.get('data', {}).keys())}")
-                    await _async_broadcast(json.dumps({"type": "config", "data": config}))
+                    raw_updates = msg.get("data", {})
+                    if not isinstance(raw_updates, dict):
+                        continue
+                    updates = _normalize_config_updates(raw_updates)
+                    write_config(updates)
+                    if any(is_token_key(k) for k in updates):
+                        _invalidate_discord_cache()
+                        try:
+                            from cogs import suser as suser_cog
+                            suser_cog.clear_search_caches()
+                        except Exception:
+                            pass
+                    fresh = read_config()
+                    safe_fresh = _redact_config_for_client(fresh)
+                    add_log(f"Config updated: {list(updates.keys())}")
+                    await _async_broadcast(json.dumps({"type": "config", "data": safe_fresh}))
+                    if any(is_token_key(k) or k.startswith("token_status") for k in updates):
+                        _notify_config_change(fresh)
 
                 elif msg_type == "trigger_spammer":
                     val = msg.get("enabled", False)
-                    config = read_config()
-                    config["spam_enabled"] = "true" if val else "false"
-                    write_config(config)
+                    write_config({"spam_enabled": "true" if val else "false"})
+                    safe_fresh = _redact_config_for_client(read_config())
                     add_log(f"Spammer toggled: {val}")
-                    await _async_broadcast(json.dumps({"type": "config", "data": config}))
+                    await _async_broadcast(json.dumps({"type": "config", "data": safe_fresh}))
 
                 elif msg_type == "clear_history":
                     clear_history()
@@ -273,19 +584,202 @@ async def _ws_handler(websocket):
         WS_CLIENTS.discard(websocket)
 
 class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+    _ALLOWED_EXACT = {
+        "index.html",
+        "favicon.ico",
+        "site.webmanifest",
+        "logo.png",
+        "response.png",
+    }
+    _ALLOWED_PREFIXES = ("pages/", "common/", "assets/", "fonts/")
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("directory", BASE_DIR)
+        super().__init__(*args, **kwargs)
+
     def log_message(self, format, *args):
         pass
 
-    def do_GET(self):
-        if self.path == "/" or self.path == "/index.html":
-            self.send_response(200)
-            self.send_header("Content-type", "text/html; charset=utf-8")
+    def _clean_path(self):
+        return urlparse(self.path).path or "/"
+
+    def _check_dashboard_auth(self):
+        auth_hdr = self.headers.get("Authorization") or ""
+        ok = _is_dashboard_authorized(auth_hdr)
+        if not ok:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="STORMGOD"')
+            self.send_header("Content-type", "application/json")
             self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(json.dumps({"error": "Authentication required"}).encode("utf-8"))
+        return ok
+
+    def _read_json_body(self, max_bytes=1_048_576):
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return None, 400, "Invalid Content-Length header."
+        if length < 0:
+            return None, 400, "Invalid negative Content-Length."
+        if length > max_bytes:
+            return None, 413, f"Request body exceeds limit ({max_bytes} bytes)."
+        raw_body = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            return None, 400, "Malformed JSON payload."
+        if not isinstance(parsed, dict):
+            return None, 400, "JSON object expected."
+        return parsed, 0, ""
+
+    def _is_allowed_static_path(self):
+        raw_path = unquote(self._clean_path()).replace("\\", "/").lstrip("/")
+        if not raw_path or raw_path.endswith("/"):
+            return False
+        parts = [p for p in raw_path.split("/") if p]
+        if not parts or any(p.startswith(".") or p in ("..", ".") for p in parts):
+            return False
+        low = raw_path.lower()
+        if not (low in self._ALLOWED_EXACT or any(low.startswith(pref) for pref in self._ALLOWED_PREFIXES)):
+            return False
+        resolved = os.path.realpath(os.path.join(BASE_DIR, *parts))
+        base_real = os.path.realpath(BASE_DIR)
+        if not (resolved == base_real or resolved.startswith(base_real + os.sep)):
+            return False
+        if os.path.isdir(resolved):
+            return False
+        return True
+
+    def list_directory(self, path):
+        self.send_error(403, "Forbidden")
+        return None
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.end_headers()
+
+    def do_HEAD(self):
+        req_path = self._clean_path()
+        if req_path == "/healthz":
+            self.send_response(200)
+            self.send_header("Content-type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            return
+        if not self._check_dashboard_auth():
+            return
+        if req_path in ("/", "/index.html"):
             if os.path.exists(INDEX_FILE):
+                self.send_response(200)
+                self.send_header("Content-type", "text/html; charset=utf-8")
+                self.end_headers()
+            else:
+                self.send_error(404, "Not Found")
+            return
+        if not self._is_allowed_static_path():
+            self.send_error(403, "Forbidden")
+            return
+        super().do_HEAD()
+
+    def do_GET(self):
+        req_path = self._clean_path()
+        if req_path == "/healthz":
+            self.send_response(200)
+            self.send_header("Content-type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            if (os.environ.get("DASHBOARD_PASSWORD") or "").strip():
+                body = {"status": "ok"}
+            else:
+                body = {
+                    "status": "ok",
+                    "accounts": ACCOUNTS_STATE,
+                    "media": get_media_stats(),
+                }
+            self.wfile.write(json.dumps(body).encode("utf-8"))
+            return
+
+        if not self._check_dashboard_auth():
+            return
+
+        if req_path == "/api/state":
+            self.send_response(200)
+            self.send_header("Content-type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(json.dumps(_build_state_snapshot()).encode("utf-8"))
+            return
+
+        if req_path == "/api/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            client_q = queue.Queue(maxsize=128)
+            with _SSE_LOCK:
+                SSE_CLIENTS.add(client_q)
+            try:
+                snap = _build_state_snapshot()
+                init_frames = [
+                    {"type": "config", "data": snap["config"]},
+                    {"type": "logs", "data": snap["logs"]},
+                    {"type": "structured_logs", "data": snap["structured_logs"]},
+                    {"type": "balance_update", "data": snap["credits_balance"]},
+                    {"type": "accounts_status", "data": snap["accounts"]},
+                    {"type": "media_stats", "data": snap["media"]},
+                    {"type": "cmd_activity", "data": snap["cmd_activity"]},
+                ]
+                for frame in init_frames:
+                    payload = f"data: {json.dumps(frame)}\n\n".encode("utf-8")
+                    self.wfile.write(payload)
+                self.wfile.flush()
+
+                while True:
+                    try:
+                        msg = client_q.get(timeout=15.0)
+                        self.wfile.write(f"data: {msg}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except Exception:
+                pass
+            finally:
+                with _SSE_LOCK:
+                    SSE_CLIENTS.discard(client_q)
+            return
+
+        if req_path in ("/", "/index.html"):
+            if os.path.exists(INDEX_FILE):
+                self.send_response(200)
+                self.send_header("Content-type", "text/html; charset=utf-8")
+                self.end_headers()
                 with open(INDEX_FILE, "rb") as f:
                     self.wfile.write(f.read())
             else:
-                self.wfile.write(b"<h1>STORMGOD Dashboard Index Not Found</h1>")
+                self.send_error(404, "Not Found")
+            return
+
+        if self.path.startswith("/api/suser/status"):
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            job_id = (qs.get("job_id", [""])[0] or "").strip()
+            from cogs import suser as suser_cog
+            job = suser_cog.get_search_job(job_id)
+            code = 200 if job else 404
+            payload = job if job else {"ok": False, "error": "Search job not found."}
+            self.send_response(code)
+            self.send_header("Content-type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
             return
 
         if self.path.startswith("/api/suser"):
@@ -293,11 +787,13 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query)
             scope = (qs.get("scope", ["all"])[0] or "all").strip().lower()
             query = (qs.get("q", [""])[0] or "").strip()
+            use_async = (qs.get("async", [""])[0] or qs.get("background", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+            force_refresh = (qs.get("refresh", [""])[0] or "").strip().lower() in ("1", "true", "yes")
 
             def _reply_json(code, payload):
                 self.send_response(code)
                 self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(json.dumps(payload).encode("utf-8"))
 
@@ -305,17 +801,31 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 _reply_json(400, {"ok": False, "error": "Enter a username, display name, or nickname to search."})
                 return
 
-            cfg = read_config()
-            token = (cfg.get("token") or cfg.get("token2") or "").strip()
-            if not token or token == "YOUR_TOKEN_HERE":
+            if scope != "all" and not scope.isdigit():
+                _reply_json(400, {"ok": False, "error": f"Invalid server ID '{scope}'. Use a numeric server ID or 'all'."})
+                return
+
+            token = _first_configured_token(read_config())
+            if not token:
                 _reply_json(400, {"ok": False, "error": "No Discord token configured in .env, config.txt, or Supabase."})
                 return
 
             try:
                 from cogs import suser as suser_cog
 
+                if use_async:
+                    job_snap = suser_cog.start_background_search(
+                        token,
+                        scope,
+                        query,
+                        gateway_cb=_GATEWAY_SEARCH_CALLBACK,
+                        force_refresh=force_refresh,
+                    )
+                    _reply_json(200, job_snap)
+                    return
+
                 if scope == "all":
-                    guilds, status, err = suser_cog._fetch_guilds(token)
+                    guilds, status, err = suser_cog._fetch_guilds(token, force_refresh=force_refresh)
                     if status != 200:
                         reason = (
                             "Invalid or expired Discord token (HTTP 401)."
@@ -324,45 +834,60 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                         )
                         _reply_json(502 if status != 401 else 401, {"ok": False, "error": reason})
                         return
-                    scan_list = guilds[:suser_cog.MAX_GUILDS_SCAN]
-                    raw_hits = []
-                    errors = 0
-                    for g in scan_list:
-                        members, m_status, _ = suser_cog._search_guild_members(token, g["id"], query, limit=25)
-                        if m_status == 200 and members:
-                            raw_hits.append((g["id"], g["name"], members))
-                        elif m_status not in (200, 403, 404):
-                            errors += 1
-                        time.sleep(0.05)
+                    guild_hits, scanned_n, errors, abort_msg = suser_cog.scan_guilds_gently(
+                        token, guilds, query, limit=25, gateway_cb=_GATEWAY_SEARCH_CALLBACK
+                    )
+                    raw_hits = list(guild_hits)
+                    raw_hits.extend(suser_cog._search_relationships_and_dms(token, query, force_refresh=force_refresh))
+                    if _GATEWAY_SEARCH_CALLBACK:
+                        try:
+                            raw_hits.extend(_GATEWAY_SEARCH_CALLBACK(token, [g["id"] for g in guilds[:suser_cog.MAX_GUILDS_SCAN]], query) or [])
+                        except Exception:
+                            pass
                     results = suser_cog._merge_matches(raw_hits, query)
-                    _reply_json(200, {
+                    payload = {
                         "ok": True,
                         "query": query,
-                        "scope": f"ALL ({len(scan_list)} servers)",
-                        "scanned": len(scan_list),
+                        "scope": f"ALL ({scanned_n} servers + contacts)",
+                        "scanned": scanned_n,
                         "errors": errors,
                         "total": len(results),
                         "results": results,
-                    })
+                    }
+                    if abort_msg:
+                        payload["warning"] = abort_msg
+                    _reply_json(200, payload)
                     return
 
-                if not scope.isdigit():
-                    _reply_json(400, {"ok": False, "error": f"Invalid server ID '{scope}'. Use a numeric server ID or 'all'."})
-                    return
+                raw_hits = []
+                guild_name = suser_cog._fetch_guild_name(token, scope)
+                if _GATEWAY_SEARCH_CALLBACK:
+                    try:
+                        gw_hits = _GATEWAY_SEARCH_CALLBACK(token, [scope], query) or []
+                        if gw_hits:
+                            raw_hits.extend(gw_hits)
+                            guild_name = gw_hits[0][1] or guild_name
+                    except Exception:
+                        pass
+                status, err = 200 if raw_hits else 0, ""
+                if not raw_hits:
+                    members, status, err = suser_cog._search_guild_members(token, scope, query, limit=100)
+                    if status == 200 and members:
+                        raw_hits.append((scope, guild_name, members))
 
-                members, status, err = suser_cog._search_guild_members(token, scope, query, limit=100)
-                if status != 200:
+                if status != 200 and not raw_hits:
                     reason = {
+                        202: "Discord is indexing members for this server (HTTP 202). Retry in ~15 seconds.",
                         401: "Invalid or expired Discord token (HTTP 401).",
-                        403: "No permission / not a member of that server.",
+                        403: "No permission / server search blocked for this server.",
                         404: "Server not found.",
                         429: "Rate limited by Discord. Try again shortly.",
                     }.get(status, f"HTTP {status}: {err}")
-                    _reply_json(401 if status == 401 else 502, {"ok": False, "error": reason})
+                    resp_code = 202 if status == 202 else (401 if status == 401 else 502)
+                    _reply_json(resp_code, {"ok": False, "error": reason})
                     return
 
-                guild_name = suser_cog._fetch_guild_name(token, scope)
-                results = suser_cog._merge_matches([(scope, guild_name, members)], query)
+                results = suser_cog._merge_matches(raw_hits, query)
                 _reply_json(200, {
                     "ok": True,
                     "query": query,
@@ -379,7 +904,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/cogs"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             try:
                 from cog_manager import get_cog_manager
@@ -400,7 +924,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/afk"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             try:
                 import supabase_db
@@ -426,7 +949,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/commands"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(json.dumps(get_cmd_activity()).encode("utf-8"))
             return
@@ -434,7 +956,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/saved"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             try:
                 import supabase_db, sqlite3
@@ -461,7 +982,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/media/history"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             try:
                 from commands.media_engine import get_media_history_rows
@@ -474,7 +994,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/likes"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             try:
                 import supabase_db, sqlite3
@@ -501,7 +1020,6 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/media"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(json.dumps(get_media_stats()).encode("utf-8"))
             return
@@ -509,34 +1027,34 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/accounts"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(json.dumps(ACCOUNTS_STATE).encode("utf-8"))
             return
 
-        if self.path.startswith("/api/config"):
+        if req_path == "/api/config":
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            cfg = read_config()
+            cfg = _redact_config_for_client(read_config())
             self.wfile.write(json.dumps(cfg).encode("utf-8"))
             return
 
         if self.path.startswith("/api/discord/guilds"):
             from urllib.parse import parse_qs, urlparse
-            qs = parse_qs(urlparse(self.path).query)
-            token = (qs.get("token", [""])[0] or "").strip()
-            if not token:
-                cfg = read_config()
-                token = (cfg.get("token") or cfg.get("token2") or "").strip()
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            token = _resolve_request_token(qs)
+            force_ref = (qs.get("refresh", [""])[0] or "").strip().lower() in ("1", "true")
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             if not token or token == "YOUR_TOKEN_HERE":
                 self.wfile.write(json.dumps({"error": "No token provided"}).encode("utf-8"))
                 return
+            if not force_ref:
+                cached_guilds = _get_discord_cache(token, "guilds", ttl=120.0)
+                if cached_guilds is not None:
+                    self.wfile.write(json.dumps(cached_guilds).encode("utf-8"))
+                    return
             try:
                 import requests
                 r = requests.get(
@@ -545,24 +1063,24 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                     timeout=8,
                 )
                 if r.status_code == 200:
+                    try:
+                        _set_discord_cache(token, "guilds", r.json())
+                    except Exception:
+                        pass
                     self.wfile.write(r.text.encode("utf-8"))
                 else:
-                    self.wfile.write(json.dumps({"error": f"Discord API error {r.status_code}"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
             except Exception as e:
                 self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
             return
 
         if self.path.startswith("/api/discord/channels"):
             from urllib.parse import parse_qs, urlparse
-            qs = parse_qs(urlparse(self.path).query)
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             guild_id = (qs.get("guild_id", [""])[0] or "").strip()
-            token = (qs.get("token", [""])[0] or "").strip()
-            if not token:
-                cfg = read_config()
-                token = (cfg.get("token") or cfg.get("token2") or "").strip()
+            token = _resolve_request_token(qs)
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             if not guild_id.isdigit() or not token or token == "YOUR_TOKEN_HERE":
                 self.wfile.write(json.dumps({"error": "Invalid guild_id or token"}).encode("utf-8"))
@@ -577,50 +1095,155 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 if r.status_code == 200:
                     self.wfile.write(r.text.encode("utf-8"))
                 else:
-                    self.wfile.write(json.dumps({"error": f"Discord API error {r.status_code}"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
             except Exception as e:
                 self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
             return
 
+        if self.path.startswith("/api/discord/user_profile"):
+            from datetime import datetime, timezone
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            uid = (qs.get("id", [""])[0] or "").strip()
+            guild_id = (qs.get("guild_id", [""])[0] or "").strip()
+            token = _first_configured_token(read_config())
+
+            def _reply_up(code, payload):
+                self.send_response(code)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+            if not uid.isdigit() or not token:
+                _reply_up(400, {"ok": False, "error": "Invalid user ID or missing Discord token."})
+                return
+
+            cache_key = f"user_profile:{uid}:{guild_id}"
+            cached_up = _get_discord_cache(token, cache_key, ttl=90.0)
+            if cached_up is not None:
+                _reply_up(200, cached_up)
+                return
+
+            try:
+                import requests
+                headers = _discord_headers(token)
+                params = {"with_mutual_guilds": "true"}
+                if guild_id.isdigit():
+                    params["guild_id"] = guild_id
+                pr = requests.get(f"https://discord.com/api/v9/users/{uid}/profile", headers=headers, params=params, timeout=8)
+                user_obj = {}
+                up = {}
+                guild_member = {}
+                mutual_raw = []
+                connected = []
+
+                if pr.status_code == 200:
+                    pdata = pr.json() or {}
+                    user_obj = pdata.get("user") or {}
+                    up = pdata.get("user_profile") or {}
+                    guild_member = pdata.get("guild_member") or {}
+                    mutual_raw = pdata.get("mutual_guilds") or []
+                    connected = pdata.get("connected_accounts") or []
+                else:
+                    ur = requests.get(f"https://discord.com/api/v9/users/{uid}", headers=headers, timeout=8)
+                    if ur.status_code != 200:
+                        _reply_up(401 if ur.status_code == 401 else 502, {"ok": False, "error": _format_discord_error(ur)})
+                        return
+                    user_obj = ur.json() or {}
+
+                guild_names = {}
+                if mutual_raw:
+                    cached_g = _get_discord_cache(token, "guilds", ttl=120.0)
+                    if isinstance(cached_g, list):
+                        guild_names = {str(g.get("id")): g.get("name") or str(g.get("id")) for g in cached_g if isinstance(g, dict) and g.get("id")}
+                    else:
+                        try:
+                            gr = requests.get("https://discord.com/api/v9/users/@me/guilds", headers=headers, timeout=6)
+                            if gr.status_code == 200 and isinstance(gr.json(), list):
+                                g_list = gr.json()
+                                _set_discord_cache(token, "guilds", g_list)
+                                guild_names = {str(g.get("id")): g.get("name") or str(g.get("id")) for g in g_list if g.get("id")}
+                        except Exception:
+                            pass
+
+                mutual_guilds = [
+                    {
+                        "id": str(mg.get("id", "")),
+                        "name": guild_names.get(str(mg.get("id", "")), str(mg.get("id", ""))),
+                        "nick": mg.get("nick") or "",
+                    }
+                    for mg in mutual_raw if isinstance(mg, dict) and mg.get("id")
+                ]
+
+                uname = user_obj.get("username") or "unknown"
+                disc = user_obj.get("discriminator")
+                handle = f"{uname}#{disc}" if disc and disc != "0" else f"@{uname}"
+                banner_hash = up.get("banner") or user_obj.get("banner")
+                accent_int = up.get("accent_color") if up.get("accent_color") is not None else user_obj.get("accent_color")
+                accent_hex = f"#{accent_int:06x}" if isinstance(accent_int, int) else str(user_obj.get("banner_color") or "")
+
+                created_ms = (int(uid) >> 22) + 1420070400000
+                created_at = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+
+                profile_payload = {
+                    "ok": True,
+                    "id": uid,
+                    "username": uname,
+                    "global_name": user_obj.get("global_name") or "",
+                    "handle": handle,
+                    "bot": bool(user_obj.get("bot")),
+                    "avatar_url": _build_avatar_url(uid, user_obj.get("avatar")),
+                    "banner_url": _build_banner_url(uid, banner_hash),
+                    "accent_color_hex": accent_hex,
+                    "bio": up.get("bio") or user_obj.get("bio") or "",
+                    "pronouns": up.get("pronouns") or "",
+                    "guild_nick": guild_member.get("nick") or "",
+                    "created_at": created_at,
+                    "mutual_guilds": mutual_guilds,
+                    "connected_accounts": [
+                        {"type": c.get("type", ""), "name": c.get("name", ""), "verified": bool(c.get("verified"))}
+                        for c in connected if isinstance(c, dict)
+                    ],
+                }
+                _set_discord_cache(token, cache_key, profile_payload)
+                _reply_up(200, profile_payload)
+            except Exception as e:
+                _reply_up(500, {"ok": False, "error": str(e)})
+            return
+
         if self.path.startswith("/api/discord/user"):
             from urllib.parse import parse_qs, urlparse
-            qs = parse_qs(urlparse(self.path).query)
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             uid = (qs.get("id", [""])[0] or "").strip()
-            cfg = read_config()
-            token = (cfg.get("token") or cfg.get("token2") or "").strip()
+            token = _first_configured_token(read_config())
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            if not uid.isdigit() or not token or token == "YOUR_TOKEN_HERE":
+            if not uid.isdigit() or not token:
                 self.wfile.write(json.dumps({"error": "Invalid user ID or token"}).encode("utf-8"))
                 return
             try:
                 import requests
                 r = requests.get(
                     f"https://discord.com/api/v9/users/{uid}",
-                    headers={"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                    headers=_discord_headers(token),
                     timeout=8,
                 )
                 if r.status_code == 200:
                     self.wfile.write(r.text.encode("utf-8"))
                 else:
-                    self.wfile.write(json.dumps({"error": f"Discord API error {r.status_code}"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
             except Exception as e:
                 self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
             return
 
         if self.path.startswith("/api/discord/me"):
             from urllib.parse import parse_qs, urlparse
-            query_components = parse_qs(urlparse(self.path).query)
-            token = query_components.get("token", [""])[0]
-            if not token:
-                cfg = read_config()
-                token = cfg.get("token", "")
+            query_components = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            token = _resolve_request_token(query_components)
 
             self.send_response(200)
             self.send_header("Content-type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
             if not token or token == "YOUR_TOKEN_HERE":
@@ -629,25 +1252,35 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
             try:
                 import requests
-                headers = {"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-                r = requests.get("https://discord.com/api/v9/users/@me", headers=headers, timeout=6)
+                r = requests.get("https://discord.com/api/v9/users/@me", headers=_discord_headers(token), timeout=6)
                 if r.status_code == 200:
-                    self.wfile.write(r.text.encode("utf-8"))
+                    enriched = _enrich_user_profile(token, r.json())
+                    self.wfile.write(json.dumps(enriched).encode("utf-8"))
                 else:
-                    self.wfile.write(json.dumps({"error": f"Discord API error {r.status_code}"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
             except Exception as e:
                 self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
+            return
+
+        if not self._is_allowed_static_path():
+            self.send_error(403, "Forbidden")
             return
 
         super().do_GET()
 
     def do_POST(self):
+        if not self._check_dashboard_auth():
+            return
         if self.path.startswith("/api/afk"):
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self.send_response(err_code)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": err_msg}).encode("utf-8"))
+                return
             try:
                 import supabase_db
-                data = json.loads(body)
                 updates = {}
                 if "afk_enabled" in data:
                     updates["afk_enabled"] = "true" if data["afk_enabled"] else "false"
@@ -668,13 +1301,12 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 # Sync to local config.txt and Supabase storm_config (category='afk')
                 write_config(updates)
                 sb_ok = supabase_db.is_enabled()
-                cfg = read_config()
+                cfg = _redact_config_for_client(read_config())
                 _broadcast(json.dumps({"type": "config", "data": cfg}))
                 add_log(f"AFK / custom phrases saved ({'Supabase' if sb_ok else 'local'}).")
 
                 self.send_response(200)
                 self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "success", "backend": "supabase" if sb_ok else "local"}).encode("utf-8"))
             except Exception as e:
@@ -684,21 +1316,149 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
             return
 
-        if self.path.startswith("/api/config"):
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        if self.path.startswith("/api/discord/profile"):
+            def _send_profile_json(code, payload):
+                self.send_response(code)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                _send_profile_json(err_code, {"ok": False, "error": err_msg})
+                return
+
             try:
-                data = json.loads(body)
-                config = read_config()
-                config.update(data)
-                write_config(config)
+                import requests
+                slot = int(data.get("slot") or 1)
+                if slot < 1:
+                    _send_profile_json(400, {"ok": False, "error": "Slot must be >= 1."})
+                    return
+                tok_key = "token" if slot == 1 else f"token{slot}"
+                if "token" in data:
+                    raw_tok = data.get("token")
+                    token = normalize_token(raw_tok if isinstance(raw_tok, str) else "")
+                else:
+                    cfg = read_config()
+                    token = normalize_token(cfg.get(tok_key) if isinstance(cfg.get(tok_key), str) else "")
+                if not token or token == "YOUR_TOKEN_HERE":
+                    _send_profile_json(400, {"ok": False, "error": "No token configured for this account."})
+                    return
+
+                status_val = data.get("status")
+                if status_val is not None:
+                    status_val = str(status_val).strip().lower()
+                    if status_val not in _VALID_PRESENCE_STATUSES:
+                        _send_profile_json(400, {"ok": False, "error": f"Invalid status '{status_val}'. Choose online, idle, dnd, or invisible."})
+                        return
+
+                custom_provided = "custom_status" in data
+                custom_text = str(data.get("custom_status") or "").strip() if custom_provided else None
+                custom_emoji = str(data.get("custom_emoji") or "").strip() if custom_provided else ""
+
+                headers = _discord_headers(token)
+                result = {"ok": True}
+
+                if status_val is not None or custom_provided:
+                    settings_body = {}
+                    if status_val is not None:
+                        settings_body["status"] = status_val
+                    if custom_provided:
+                        if custom_text:
+                            cs_obj = {"text": custom_text}
+                            if custom_emoji:
+                                cs_obj["emoji_name"] = custom_emoji
+                            settings_body["custom_status"] = cs_obj
+                        else:
+                            settings_body["custom_status"] = None
+                    sr = requests.patch(
+                        "https://discord.com/api/v9/users/@me/settings",
+                        headers=headers,
+                        json=settings_body,
+                        timeout=8,
+                    )
+                    if sr.status_code != 200:
+                        err_code = 401 if sr.status_code == 401 else (400 if sr.status_code == 400 else 502)
+                        _send_profile_json(err_code, {"ok": False, "error": _format_discord_error(sr)})
+                        return
+                    s_resp = sr.json() or {}
+                    known_status = s_resp.get("status") or status_val
+                    result["status"] = known_status
+                    result["custom_status"] = s_resp.get("custom_status")
+                    if custom_provided:
+                        notify_text = custom_text
+                        notify_emoji = custom_emoji
+                    else:
+                        cs_resp = s_resp.get("custom_status") or {}
+                        notify_text = cs_resp.get("text")
+                        notify_emoji = cs_resp.get("emoji_name") or ""
+                    if known_status:
+                        _notify_presence_update(token, known_status, notify_text, notify_emoji)
+
+                if "bio" in data:
+                    bio_val = str(data.get("bio") or "")
+                    br = requests.patch(
+                        "https://discord.com/api/v9/users/@me/profile",
+                        headers=headers,
+                        json={"bio": bio_val},
+                        timeout=8,
+                    )
+                    if br.status_code in (400, 404, 405):
+                        br = requests.patch(
+                            "https://discord.com/api/v9/users/@me",
+                            headers=headers,
+                            json={"bio": bio_val},
+                            timeout=8,
+                        )
+                    if br.status_code != 200:
+                        err_code = 401 if br.status_code == 401 else (400 if br.status_code == 400 else 502)
+                        _send_profile_json(err_code, {"ok": False, "error": _format_discord_error(br)})
+                        return
+                    result["bio"] = (br.json() or {}).get("bio", bio_val)
+
+                add_log(f"Updated Discord profile/status for Account #{slot}.")
+                _invalidate_discord_cache(token)
+                _send_profile_json(200, result)
+            except Exception as e:
+                _send_profile_json(500, {"ok": False, "error": str(e)})
+            return
+
+        if self.path.startswith("/api/history/clear"):
+            clear_history()
+            self.send_response(200)
+            self.send_header("Content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True}).encode("utf-8"))
+            return
+
+        if self.path.startswith("/api/config"):
+            raw_json, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self.send_response(err_code)
+                self.send_header("Content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": err_msg}).encode("utf-8"))
+                return
+            try:
+                data = _normalize_config_updates(raw_json)
+                write_config(data)
+                if any(is_token_key(k) for k in data):
+                    _invalidate_discord_cache()
+                    try:
+                        from cogs import suser as suser_cog
+                        suser_cog.clear_search_caches()
+                    except Exception:
+                        pass
+                fresh = read_config()
+                safe_fresh = _redact_config_for_client(fresh)
                 add_log(f"Config updated via HTTP: {list(data.keys())}")
-                _broadcast(json.dumps({"type": "config", "data": config}))
+                _broadcast(json.dumps({"type": "config", "data": safe_fresh}))
+                if any(is_token_key(k) or k.startswith("token_status") for k in data):
+                    _notify_config_change(fresh)
                 self.send_response(200)
                 self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
-                self.wfile.write(json.dumps({"status": "success", "config": config}).encode("utf-8"))
+                self.wfile.write(json.dumps({"status": "success", "config": safe_fresh}).encode("utf-8"))
             except Exception as e:
                 self.send_response(500)
                 self.send_header("Content-type", "application/json")
@@ -710,17 +1470,26 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
 
 
+class _StormThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+
 def start_server(http_port=8085, ws_port=8086, open_browser=True):
+    http_ready = threading.Event()
+    bind_err = [None]
+
     def run_http():
         try:
-            handler = CustomHTTPRequestHandler
-            socketserver.ThreadingTCPServer.allow_reuse_address = True
-            with socketserver.ThreadingTCPServer(("", http_port), handler) as httpd:
-                httpd.daemon_threads = True
+            with _StormThreadingHTTPServer(("", http_port), CustomHTTPRequestHandler) as httpd:
                 print(f"\033[92m[STORMGOD] HTTP Web Dashboard listening on port {http_port}\033[0m")
+                http_ready.set()
                 httpd.serve_forever()
         except Exception as e:
+            bind_err[0] = e
             print(f"[STORMGOD] HTTP Server failed: {e}")
+            http_ready.set()
 
     def run_ws():
         nonlocal ws_port
@@ -740,7 +1509,15 @@ def start_server(http_port=8085, ws_port=8086, open_browser=True):
             print(f"[STORMGOD] WS Server failed on port {ws_port}: {e}")
 
     threading.Thread(target=run_http, daemon=True).start()
-    threading.Thread(target=run_ws, daemon=True).start()
+    http_ready.wait(timeout=5.0)
+    if bind_err[0] is not None:
+        raise RuntimeError(f"HTTP Server failed to bind port {http_port}: {bind_err[0]}")
+
+    global _ACTIVE_WS_PORT
+    has_ws = bool(ws_port and int(ws_port) > 0 and int(ws_port) != int(http_port))
+    _ACTIVE_WS_PORT = int(ws_port) if has_ws else 0
+    if has_ws:
+        threading.Thread(target=run_ws, daemon=True).start()
 
     if open_browser:
         def open_b():

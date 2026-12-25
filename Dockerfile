@@ -1,27 +1,30 @@
 FROM python:3.11-slim
 
-# Set working directory
 WORKDIR /app
 
-ENV DOCKER=1
+ENV DOCKER=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    gcc \
-    libffi-dev \
-    libjpeg-dev \
-    zlib1g-dev \
+# Install minimal runtime dependencies (TLS certs + ffmpeg for media downloads)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements and install
+# Ensure runtime writable folders exist on fresh cloud deploys
+RUN mkdir -p /app/data /app/downloads/music /app/downloads/video /app/messages
+
+# Install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy project files
+# Copy project source and web assets
 COPY . .
 
-# Expose HTTP dashboard and WebSocket log streams
-EXPOSE 8085 8086
+# Local HTTP+WS ports & Render $PORT
+EXPOSE 8085 8086 10000
 
-# Start the watchdog process which spins up the kernel
-CMD ["python", "main.py"]
+# Run unbuffered worker
+CMD ["python", "-u", "main.py"]

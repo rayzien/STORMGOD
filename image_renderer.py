@@ -103,12 +103,18 @@ CATEGORY_COLORS = {
 
 
 def _download_font(url, filename):
-    """Download a font file if not already cached."""
+    """Download a font file if not already cached (fast 3s timeout, once per filename)."""
+    os.makedirs(FONTS_DIR, exist_ok=True)
     filepath = os.path.join(FONTS_DIR, filename)
     if os.path.exists(filepath):
         return filepath
+    attempted = getattr(_download_font, "_attempted", set())
+    if filename in attempted:
+        return None
+    attempted.add(filename)
+    _download_font._attempted = attempted
     try:
-        r = http_requests.get(url, timeout=15)
+        r = http_requests.get(url, timeout=3)
         if r.status_code == 200:
             with open(filepath, "wb") as f:
                 f.write(r.content)
@@ -118,34 +124,41 @@ def _download_font(url, filename):
     return None
 
 
+_FONTS_CACHE = None
+
+
 def _load_fonts():
-    """Load premium fonts with fallback chain."""
-    # Try downloading Inter and JetBrains Mono from Google Fonts CDN
+    """Load premium fonts with cached Windows/Linux/Docker fallback chain."""
+    global _FONTS_CACHE
+    if _FONTS_CACHE is not None:
+        return _FONTS_CACHE
+
     font_urls = {
         "Inter-Bold.ttf": "https://github.com/google/fonts/raw/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf",
         "JetBrainsMono-Regular.ttf": "https://github.com/JetBrains/JetBrainsMono/raw/master/fonts/ttf/JetBrainsMono-Regular.ttf",
     }
-    
-    # Try to download fonts (non-blocking, uses cache)
+
     for fname, url in font_urls.items():
         _download_font(url, fname)
-    
-    # Font loading priority
+
     title_candidates = [
         os.path.join(FONTS_DIR, "Inter-Bold.ttf"),
-        "arialbd.ttf", "segoeui.ttf", "consolab.ttf"
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "arialbd.ttf", "segoeui.ttf", "consolab.ttf",
     ]
     body_candidates = [
         os.path.join(FONTS_DIR, "JetBrainsMono-Regular.ttf"),
-        "consolas.ttf", "lucon.ttf", "cour.ttf", "arial.ttf"
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "consolas.ttf", "lucon.ttf", "cour.ttf", "arial.ttf",
     ]
-    
+
     font_title = None
     font_body = None
     font_small = None
     font_header = None
-    
-    # Load title font
+
     for f_path in title_candidates:
         try:
             font_header = ImageFont.truetype(f_path, 28)
@@ -153,8 +166,7 @@ def _load_fonts():
             break
         except (OSError, IOError):
             continue
-    
-    # Load body font
+
     for f_path in body_candidates:
         try:
             font_body = ImageFont.truetype(f_path, 14)
@@ -162,16 +174,16 @@ def _load_fonts():
             break
         except (OSError, IOError):
             continue
-    
-    # Ultimate fallback
+
     if not font_title:
         font_header = ImageFont.load_default()
         font_title = ImageFont.load_default()
     if not font_body:
         font_body = ImageFont.load_default()
         font_small = ImageFont.load_default()
-    
-    return font_header, font_title, font_body, font_small
+
+    _FONTS_CACHE = (font_header, font_title, font_body, font_small)
+    return _FONTS_CACHE
 
 
 def _draw_gradient_bg(img, colors=None):
@@ -324,6 +336,7 @@ def generate_glass_card(title, lines, output_filename="response.png"):
     # Blend and save
     final_img = Image.alpha_composite(base_img, overlay)
     output_path = os.path.join(BASE_DIR, output_filename)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
     final_img.save(output_path, "PNG")
     return output_path
 
@@ -391,7 +404,11 @@ def generate_help_card(title, lines, output_filename="response.png"):
     # Body lines with category color detection
     start_y = cy0 + header_h + 24
     current_cat_color = TEXT_SILVER
-    
+    try:
+        from commands.help_command import COMMANDS_DOC as _HELP_COMMANDS_DOC
+    except Exception:
+        _HELP_COMMANDS_DOC = {}
+
     for i, line in enumerate(lines):
         y_pos = start_y + (i * line_height)
         if y_pos > cy1 - 55:
@@ -403,10 +420,10 @@ def generate_help_card(title, lines, output_filename="response.png"):
             draw.line([(cx0 + 28, y_pos + 10), (cx1 - 28, y_pos + 10)], fill=(50, 50, 70, 150), width=1)
         elif "─" in line:
             draw.line([(cx0 + 28, y_pos + 10), (cx1 - 28, y_pos + 10)], fill=(40, 40, 55, 100), width=1)
-        elif any(icon in line for icon in ["◈", "⚡", "♫", "⚙", "🎨", "😎", "❓", "★"]):
+        elif any(icon in line for icon in ["◈", "⚡", "♫", "⚙", "🎨", "😎", "❓", "★", "💾", "🧩"]):
             # Category header — detect which category for color
             for cat_key, color in CATEGORY_COLORS.items():
-                if COMMANDS_DOC.get(cat_key, {}).get("title", "") in line:
+                if _HELP_COMMANDS_DOC.get(cat_key, {}).get("title", "") in line:
                     current_cat_color = color
                     break
             
@@ -440,5 +457,6 @@ def generate_help_card(title, lines, output_filename="response.png"):
     # Blend and save
     final_img = Image.alpha_composite(base_img, overlay)
     output_path = os.path.join(BASE_DIR, output_filename)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
     final_img.save(output_path, "PNG")
     return output_path

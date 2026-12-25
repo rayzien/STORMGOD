@@ -8,7 +8,7 @@ from web_server import add_log
 
 PROJECT_NAME = os.getenv("PROJECT_NAME", "STORMGOD")
 
-def run_spammer(bot, token):
+def run_spammer(bot, token, stop_event=None):
     wordlist = []
     messages_file = os.path.join("messages", "spam_messages.txt")
     if os.path.exists(messages_file):
@@ -33,7 +33,13 @@ def run_spammer(bot, token):
     print(f"\033[95m[{PROJECT_NAME}] [SPAWNER] Spammer Thread Initialized at sent_count={sent_count}.\033[0m")
     add_log(f"[{PROJECT_NAME}] [SPAWNER] Thread Online.")
 
-    while True:
+    def _wait(secs):
+        if stop_event:
+            return stop_event.wait(secs)
+        time.sleep(secs)
+        return False
+
+    while not (stop_event and stop_event.is_set()):
         try:
             config = read_config()
             spam_enabled = config.get("spam_enabled", "false").lower() == "true"
@@ -57,12 +63,12 @@ def run_spammer(bot, token):
 
             if spam_enabled and spam_chan_raw:
                 if max_count > 0 and sent_count >= max_count:
-                    time.sleep(5)
+                    _wait(5)
                     continue
 
                 target_channels = [c.strip() for c in spam_chan_raw.split(",") if c.strip()]
                 if not target_channels:
-                    time.sleep(3)
+                    _wait(3)
                     continue
 
                 if custom_msg:
@@ -72,15 +78,15 @@ def run_spammer(bot, token):
                     msg_content = random.choice(wordlist)
 
                 for chan_id in target_channels:
+                    if stop_event and stop_event.is_set():
+                        break
                     try:
                         bot.sendMessage(chan_id, msg_content)
                         sent_count += 1
                         
                         try:
                             from utils import write_config
-                            cur_cfg = read_config()
-                            cur_cfg["spam_sent_count"] = str(sent_count)
-                            write_config(cur_cfg)
+                            write_config({"spam_sent_count": str(sent_count)})
                         except Exception: pass
                         
                         limit_str = "∞" if (spam_infinity or max_count == 0) else f"{max_count}"
@@ -90,14 +96,14 @@ def run_spammer(bot, token):
                     except Exception as send_err:
                         print(f"\033[91m[{PROJECT_NAME}] [SPAWNER] Dispatch error to channel {chan_id}: {send_err}\033[0m")
                 
-                time.sleep(delay)
+                _wait(delay)
             else:
-                time.sleep(3)
+                _wait(3)
         except Exception as loop_err:
             print(f"\033[91m[{PROJECT_NAME}] [SPAWNER] Cycle exception: {loop_err}\033[0m")
-            time.sleep(5)
+            _wait(5)
 
-def setup(bot, token=None):
+def setup(bot, token=None, stop_event=None):
     import threading
     print(f"\033[96m[{PROJECT_NAME}] SPAWNER MODULE ARMED & SYNCED WITH CONFIG.TXT.\033[0m")
-    threading.Thread(target=run_spammer, args=(bot, token), daemon=True).start()
+    threading.Thread(target=run_spammer, args=(bot, token, stop_event), daemon=True).start()

@@ -1,78 +1,209 @@
 import os
+import tempfile
+import threading
 from dotenv import load_dotenv
 
 load_dotenv()
 
 PROJECT_NAME = os.getenv("PROJECT_NAME", "STORMGOD")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_CONFIG_LOCK = threading.RLock()
+_DISCUM_PATCHED = False
 
-def read_config():
-    config = {}
-    config_path = os.path.join(BASE_DIR, "config.txt")
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if "=" in line:
-                        key, val = line.split("=", 1)
-                        config[key.strip()] = val.strip()
-        except Exception:
-            pass
 
-    # Overlay Supabase storm_config (tokens, API keys, settings) when enabled
+class _FallbackTypeDict(dict):
+    """Dict fallback so newer Discord channel/message/relationship IDs never raise KeyError in discum."""
+
+    def __missing__(self, key):
+        return f"type_{key}"
+
+
+def patch_discum_types():
+    """Patches discum's gateway Types maps for modern Discord channel (Forum/Media) and message types."""
+    global _DISCUM_PATCHED
+    if _DISCUM_PATCHED:
+        return
     try:
-        import supabase_db
-        if supabase_db.is_enabled():
-            remote = supabase_db.get_all_config()
-            for k, v in remote.items():
-                if v != "" or k not in config:
-                    config[k] = v
-        # Optional .env DISCORD_TOKEN takes precedence if the user chooses to keep it there
-        env_token = supabase_db.get_env_discord_token()
-        if env_token:
-            config["token"] = env_token
+        from discum.gateway.types import Types
+        ch_map = _FallbackTypeDict(Types.channelTypes)
+        ch_map.update({
+            14: "guild_directory",
+            15: "guild_forum",
+            16: "guild_media",
+        })
+        Types.channelTypes = ch_map
+        Types.msgTypes = _FallbackTypeDict(Types.msgTypes)
+        Types.relationshipTypes = _FallbackTypeDict(Types.relationshipTypes)
+        _DISCUM_PATCHED = True
     except Exception:
         pass
 
+
+def is_token_key(key):
+    """Returns True for account token keys (e.g. 'token', 'token2'), excluding metadata/status keys."""
+    return (
+        isinstance(key, str)
+        and key.startswith("token")
+        and not key.startswith("token_status")
+        and not key.endswith("_configured")
+    )
+
+
+def safe_session_user(gw):
+    """Safely returns gateway session user dict without raising KeyError before READY."""
+    sess = getattr(gw, "session", None)
+    if sess is None:
+        return {}
+    sr = getattr(sess, "settings_ready", None)
+    if isinstance(sr, dict) and isinstance(sr.get("user"), dict):
+        return sr["user"]
+    try:
+        u = getattr(sess, "user", None)
+        return u if isinstance(u, dict) else {}
+    except KeyError:
+        return {}
+
+
+def normalize_token(raw_token):
+    """Normalizes a pasted Discord user token without altering raw token characters or adding prefixes."""
+    if not isinstance(raw_token, str):
+        return ""
+    tok = raw_token.strip()
+    while len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+        tok = tok[1:-1].strip()
+    if tok.lower().startswith("authorization:"):
+        tok = tok.split(":", 1)[1].strip()
+        while len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1].strip()
+    tok = "".join(tok.splitlines()).strip()
+    return tok
+
+
+def _sanitize_config_entry(key, val):
+    k = str(key or "").replace("\r", "").replace("\n", "").strip()
+    if not k or "=" in k:
+        raise ValueError(f"Invalid config key: {key!r}")
+    if is_token_key(k):
+        return k, normalize_token(val if isinstance(val, str) else "")
+    v = str("" if val is None else val).replace("\r", " ").replace("\n", " ")
+    return k, v
+
+
+def _read_config_file(config_path):
+    config = {}
+    if not os.path.exists(config_path):
+        return config
+    with open(config_path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" in line:
+                key, val = line.split("=", 1)
+                k = key.strip()
+                v = val.strip()
+                config[k] = normalize_token(v) if is_token_key(k) else v
     return config
 
-def write_config(config_dict):
-    config_path = os.path.join(BASE_DIR, "config.txt")
-    current = {}
-    if os.path.exists(config_path):
+
+def read_config():
+    with _CONFIG_LOCK:
+        config_path = os.path.join(BASE_DIR, "config.txt")
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        current[k.strip()] = v.strip()
+            config = _read_config_file(config_path)
+        except Exception:
+            config = {}
+
+        # Overlay Supabase storm_config (tokens, API keys, settings) when enabled
+        try:
+            import supabase_db
+            if supabase_db.is_enabled():
+                remote = supabase_db.get_all_config()
+                for k, v in remote.items():
+                    if v != "" or k not in config:
+                        config[k] = normalize_token(v) if is_token_key(k) else v
         except Exception:
             pass
-    current.update(config_dict)
-    try:
-        with open(config_path, "w", encoding="utf-8") as f:
-            for k, v in current.items():
-                f.write(f"{k}={v}\n")
-    except Exception as e:
-        print(f"[{PROJECT_NAME}] Config write error: {e}")
 
-    # Sync updated keys to Supabase storm_config when enabled
+        # Optional .env / Render env DISCORD_TOKEN & DISCORD_TOKEN2 serve as fallbacks when config/Supabase lack tokens
+        try:
+            import supabase_db
+            for cfg_key, slot_num in (("token", 1), ("token2", 2)):
+                if slot_num == 1:
+                    raw_env = supabase_db.get_env_discord_token()
+                else:
+                    getter = getattr(supabase_db, "get_env_discord_token", None)
+                    try:
+                        raw_env = getter(slot=2) if getter else (os.getenv("DISCORD_TOKEN2") or os.getenv("TOKEN2") or "")
+                    except TypeError:
+                        raw_env = os.getenv("DISCORD_TOKEN2") or os.getenv("TOKEN2") or ""
+                env_token = normalize_token(raw_env)
+                current_token = normalize_token(config.get(cfg_key, ""))
+                if env_token and (not current_token or current_token == "YOUR_TOKEN_HERE"):
+                    config[cfg_key] = env_token
+        except Exception:
+            pass
+
+        return config
+
+
+def write_config(config_dict):
+    normalized_updates = {}
+    for k, v in (config_dict or {}).items():
+        clean_k, clean_v = _sanitize_config_entry(k, v)
+        normalized_updates[clean_k] = clean_v
+
+    with _CONFIG_LOCK:
+        config_path = os.path.join(BASE_DIR, "config.txt")
+        try:
+            current = _read_config_file(config_path)
+        except Exception as e:
+            print(f"[{PROJECT_NAME}] Config read error before write: {e}")
+            raise
+        current.update(normalized_updates)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=BASE_DIR,
+                prefix=".config_",
+                suffix=".tmp",
+                mode="w",
+                encoding="utf-8",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
+                for k, v in current.items():
+                    f.write(f"{k}={v}\n")
+            os.replace(tmp_path, config_path)
+        except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            print(f"[{PROJECT_NAME}] Config write error: {e}")
+            raise
+
+    # Sync updated keys to Supabase storm_config outside _CONFIG_LOCK
     try:
         import supabase_db
-        if supabase_db.is_enabled() and config_dict:
-            supabase_db.set_many_config(config_dict)
-    except Exception:
-        pass
+        if supabase_db.is_enabled() and normalized_updates:
+            ok = supabase_db.set_many_config(normalized_updates)
+            if not ok:
+                supabase_db.invalidate_cache()
+                print(f"[{PROJECT_NAME}] Warning: Supabase config sync failed; invalidated cache.")
+    except Exception as e:
+        try:
+            import supabase_db
+            supabase_db.invalidate_cache()
+        except Exception:
+            pass
+        print(f"[{PROJECT_NAME}] Warning: Supabase config sync error: {e}")
 
 self_info_cache = {}
 
 def get_self_info(token):
+    token = normalize_token(token)
     if not token:
         return {"id": "", "username": "", "global_name": ""}
     if token in self_info_cache:
@@ -97,21 +228,23 @@ def get_self_info(token):
 def get_self_id(token):
     return get_self_info(token).get("id", "")
 
-def is_authorized(user_id, token=None):
+def is_authorized(user_id, token=None, self_id=None):
     config = read_config()
-    listener_id = config.get("listener_id", "self").strip()
-    self_id = get_self_id(token) if token else ""
-    user_id = str(user_id)
-    
-    if listener_id == "self":
-        return user_id == self_id
-    elif listener_id == "":
+    raw_listener = (config.get("listener_id") or "").strip()
+    if raw_listener.lower() in ("none", "off", "false", "disabled"):
         return False
-    else:
-        allowed = [i.strip() for i in listener_id.split(",") if i.strip()]
-        if "self" in allowed and self_id:
-            allowed.append(self_id)
-        return user_id in allowed
+    listener_id = raw_listener or "self"
+    resolved_self_id = str(self_id or "") or (get_self_id(token) if token else "")
+    user_id = str(user_id or "")
+    if not user_id:
+        return False
+
+    if listener_id.lower() == "self":
+        return bool(resolved_self_id) and user_id == resolved_self_id
+    allowed = [i.strip() for i in listener_id.split(",") if i.strip()]
+    if "self" in [a.lower() for a in allowed] and resolved_self_id:
+        allowed.append(resolved_self_id)
+    return user_id in allowed
 
 def is_developer(user_id):
     return str(user_id) == os.getenv("DEVELOPER_ID", "")
@@ -123,26 +256,87 @@ def log_to_nexus(name, rarity, account_id, image_url="", details="", bot_source=
     except Exception:
         pass
 
+def _chunk_discord_text(text, max_len=1950):
+    raw = str(text or "")
+    if len(raw) <= max_len:
+        return [raw] if raw else []
+    chunks = []
+    cur = []
+    cur_len = 0
+    for line in raw.splitlines(keepends=True):
+        if len(line) > max_len:
+            if cur:
+                chunks.append("".join(cur).rstrip("\n"))
+                cur, cur_len = [], 0
+            for start in range(0, len(line), max_len):
+                chunks.append(line[start:start + max_len])
+            continue
+        if cur_len + len(line) > max_len:
+            chunks.append("".join(cur).rstrip("\n"))
+            cur, cur_len = [line], len(line)
+        else:
+            cur.append(line)
+            cur_len += len(line)
+    if cur:
+        chunks.append("".join(cur).rstrip("\n"))
+    return [c for c in chunks if c]
+
+def send_text_to_discord(token, channel_id, content="", bot=None):
+    """Sends a text message safely (<=1950 chars/chunk) via discum bot with direct REST fallback."""
+    import requests
+    token = normalize_token(token)
+    chunks = _chunk_discord_text(content, max_len=1950)
+    if not chunks:
+        return False
+
+    headers = {
+        "Authorization": token,
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    }
+    url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
+    all_ok = True
+    for chunk in chunks:
+        sent_ok = False
+        if bot is not None:
+            try:
+                resp = bot.sendMessage(channel_id, chunk)
+                status = getattr(resp, "status_code", None)
+                if status is None or status in (200, 201):
+                    sent_ok = True
+            except Exception:
+                sent_ok = False
+        if not sent_ok and token:
+            try:
+                r = requests.post(url, headers=headers, json={"content": chunk}, timeout=10)
+                sent_ok = r.status_code in (200, 201)
+            except Exception:
+                sent_ok = False
+        if not sent_ok:
+            all_ok = False
+    return all_ok
+
 def send_image_to_discord(token, channel_id, file_path, content="", components=None, auto_delete_delay=0):
     import requests, json, threading, time
+    token = normalize_token(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
-    headers = {"Authorization": token}
+    headers = {"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    allow_components = bool(components) and token.startswith("Bot ")
     try:
         with open(file_path, "rb") as f:
-            files = {"file": ("response.png", f, "image/png")}
             payload = {}
             if content:
                 payload["content"] = content
-            if components:
+            if allow_components:
                 payload["components"] = components
-            
-            data = {"payload_json": json.dumps(payload)} if components else {"content": content}
-            r = requests.post(url, headers=headers, files=files, data=data, timeout=10)
-            if r.status_code not in [200, 201]:
+
+            data = {"payload_json": json.dumps(payload)} if allow_components else {"content": content}
+            r = requests.post(url, headers=headers, files={"file": ("response.png", f, "image/png")}, data=data, timeout=12)
+            if r.status_code not in (200, 201) and allow_components:
                 f.seek(0)
-                r = requests.post(url, headers=headers, files={"file": ("response.png", f, "image/png")}, data={"content": content}, timeout=10)
-            
-            if r.status_code in [200, 201] and auto_delete_delay > 0:
+                r = requests.post(url, headers=headers, files={"file": ("response.png", f, "image/png")}, data={"content": content}, timeout=12)
+
+            if r.status_code in (200, 201) and auto_delete_delay > 0:
                 try:
                     msg_id = r.json().get("id")
                     if msg_id:
@@ -153,7 +347,7 @@ def send_image_to_discord(token, channel_id, file_path, content="", components=N
                             except Exception: pass
                         threading.Thread(target=delayed_del, daemon=True).start()
                 except Exception: pass
-            return r.status_code in [200, 201]
+            return r.status_code in (200, 201)
     except Exception as e:
         print(f"[{PROJECT_NAME}] send_image_to_discord exception: {e}")
         return False
@@ -164,6 +358,7 @@ def send_file_to_discord(token, channel_id, file_path, content="", filename=None
     Returns (success: bool, status_code: int, error_msg: str).
     """
     import requests, mimetypes
+    token = normalize_token(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
     headers = {"Authorization": token}
     upload_name = filename or os.path.basename(file_path)

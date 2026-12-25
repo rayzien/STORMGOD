@@ -1,9 +1,24 @@
 services:
   - type: web
     name: stormgod-nexus
-    env: docker
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
     envVars:
+      - key: RENDER
+        value: "true"
+      - key: DOCKER
+        value: "1"
+      - key: PYTHONUNBUFFERED
+        value: "1"
       - key: PORT
-        value: 10000
+        value: "10000"
       - key: PROJECT_NAME
-        value: PROJECT STORMGOD
+        value: "PROJECT STORMGOD"
+      - key: USE_SUPABASE
+        value: "false"
+      # Optional secrets (set in Render Dashboard -> Environment or configure in Web UI -> Profiles):
+      # DISCORD_TOKEN, DISCORD_TOKEN2, DASHBOARD_PASSWORD, SUPABASE_URL, SUPABASE_SECRET_KEY, SUPABASE_PUBLISHABLE_KEY

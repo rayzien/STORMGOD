@@ -3,9 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" type="image/png" href="/assets/favicon-96x96.png" sizes="96x96" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="PROJECT STORMGOD" />
+    <link rel="manifest" href="/site.webmanifest" />
     <title>PROJECT STORMGOD — Home</title>
     <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Space+Grotesk:wght@300;400;700&family=Playfair+Display:ital,wght@0,400;0,900;1,400&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/common/style.css">
+    <link rel="stylesheet" href="/common/style.css?v=2">
     <style>
         .sg-status-tag {
             display: inline-flex;
@@ -66,33 +71,53 @@
             padding: 10px 12px;
             font-size: 12px;
         }
-        .sg-modal-backdrop {
-            display: none;
-            position: fixed;
-            inset: 0;
-            background: rgba(0,0,0,0.86);
-            backdrop-filter: blur(12px);
-            z-index: 999;
-            align-items: center;
-            justify-content: center;
-            padding: 20px;
-        }
-        .sg-modal {
+        .sg-home-finder {
+            margin: 48px auto 0;
+            max-width: 960px;
             width: 100%;
-            max-width: 680px;
-            max-height: 84vh;
+            background: rgba(0, 0, 0, 0.92);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            border-top: 2px solid var(--c1);
+            padding: 26px;
+            position: relative;
+            z-index: 20;
+            box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65);
+        }
+        .sg-home-finder input[type="text"],
+        .sg-home-finder select {
+            margin-bottom: 0;
+            padding: 11px 14px;
+            font-size: 13px;
+            min-width: 0;
+        }
+        .sg-home-finder select {
+            width: auto;
+            min-width: 210px;
+            max-width: 240px;
+        }
+        .sg-finder-row {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            align-items: stretch;
+        }
+        .sg-finder-results {
+            max-height: 400px;
+            overflow-y: auto;
             display: flex;
             flex-direction: column;
-            background: #000;
-            border: 1px solid rgba(255,255,255,0.14);
-            border-top: 2px solid var(--c1);
-            overflow: hidden;
+            gap: 8px;
         }
-        .sg-modal input[type="text"],
-        .sg-modal select {
-            margin-bottom: 0;
-            padding: 10px 12px;
-            font-size: 13px;
+        @media (max-width: 640px) {
+            .sg-home-finder {
+                padding: 18px 16px;
+                margin-top: 32px;
+            }
+            .sg-home-finder select {
+                width: 100%;
+                min-width: 0;
+                max-width: 100%;
+            }
         }
     </style>
 </head>
@@ -137,10 +162,6 @@
                 <p class="hero-eyebrow">◈ Dashboard — Overview</p>
                 <h1 class="hero-h1" style="margin-bottom:0;">STORM GOD<br><em>ENGINE</em></h1>
                 <p id="hero-active-user" style="font-family:'Space Grotesk',sans-serif; font-size:13px; color:var(--c2); margin-top:14px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase;">Active Listener: Loading...</p>
-                <div class="hero-cta" style="margin-top:20px;">
-                    <button type="button" id="open-suser-btn" class="btn" onclick="openUserSearchModal()">⌕ &nbsp;Search Users</button>
-                    <span style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.08em; text-transform:uppercase; color:rgba(255,255,255,0.4);">.suser &lt;server_id | all&gt; &lt;name&gt;</span>
-                </div>
             </div>
 
             <!-- AFK System & Custom Phrases Panel (Supabase-synced) -->
@@ -257,6 +278,39 @@
                 <div id="cogs-pill-list" style="margin-top:10px; display:flex; flex-wrap:wrap; gap:6px;"></div>
             </div>
         </div>
+
+        <!-- Bottom-Center Live User Finder & Full Profile Inspector -->
+        <div id="home-suser-section" class="sg-home-finder" role="region" aria-label="User Finder">
+            <div style="display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:16px; padding-bottom:14px; border-bottom:1px solid rgba(255,255,255,0.09);">
+                <div>
+                    <div style="font-family:'Bebas Neue',sans-serif; font-size:32px; letter-spacing:1.6px; color:#fff; line-height:1;">USER <span style="color:var(--c2);">FINDER</span></div>
+                    <div style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.08em; text-transform:uppercase; color:rgba(255,255,255,0.5); margin-top:4px;">Live search across servers, friends &amp; DMs — click any user for full profile</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <span id="home-suser-server-count" class="sg-tag">ALL SERVERS &amp; DMs</span>
+                    <button type="button" class="btn btn-ghost-dark" style="padding:5px 10px; font-size:11px;" onclick="loadHomeSearchGuilds(true)" title="Refresh Discord servers list">↻ SERVERS</button>
+                </div>
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:10px;">
+                <div class="sg-finder-row">
+                    <select id="home-suser-scope-mode" aria-label="Search scope" onchange="handleHomeSuserScopeChange()" style="flex:0 0 auto;">
+                        <option value="all" style="background:#000;">All Servers &amp; Contacts</option>
+                        <option value="server" style="background:#000;">Specific Server ID...</option>
+                    </select>
+                    <input type="text" id="home-suser-server-id" aria-label="Discord server ID" placeholder="Server ID (e.g. 123456789012345678)" style="display:none; flex:1 1 200px;" oninput="debouncedHomeUserSearch()">
+                    <input type="text" id="home-suser-query" aria-label="Search Discord username, account name, or ID" placeholder="Search username, account name, nickname, or user ID (e.g. ryu)..." autocomplete="off" oninput="debouncedHomeUserSearch()" onkeydown="if(event.key==='Enter'){event.preventDefault();runHomeUserSearch(true);}" style="flex:2 1 260px;">
+                    <button type="button" id="home-suser-submit-btn" class="btn" style="padding:0 22px; min-height:40px;" onclick="runHomeUserSearch(true)">SEARCH</button>
+                    <button type="button" id="home-suser-clear-btn" class="btn btn-ghost-dark" style="display:none; padding:0 14px; min-height:40px;" onclick="clearHomeUserSearch()">CLEAR</button>
+                </div>
+                <div id="home-suser-status" aria-live="polite" style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.06em; text-transform:uppercase; color:rgba(255,255,255,0.5);">Type a username or account name to search across your Discord servers as you type.</div>
+            </div>
+
+            <div id="home-suser-full-profile" style="display:none; margin-top:16px;"></div>
+            <div id="home-suser-results" class="sg-finder-results" style="margin-top:14px;">
+                <div style="text-align:center; padding:18px 12px; color:rgba(255,255,255,0.38); font-family:'Space Grotesk',sans-serif; font-size:12px; letter-spacing:0.08em; text-transform:uppercase;">Live user results will appear here while you type (try searching &ldquo;ryu&rdquo;)</div>
+            </div>
+        </div>
     </section>
 
     <!-- FOOTER -->
@@ -277,43 +331,11 @@
         </div>
     </footer>
 
-    <!-- User Search GUI Modal (.suser) -->
-    <div id="suser-modal" class="sg-modal-backdrop" onclick="if(event.target===this) closeUserSearchModal();">
-        <div class="sg-modal">
-            <div style="display:flex; justify-content:space-between; align-items:center; padding:20px 24px; border-bottom:1px solid rgba(255,255,255,0.1);">
-                <div>
-                    <div style="font-family:'Bebas Neue',sans-serif; font-size:30px; letter-spacing:1.5px; color:#fff; line-height:1;">USER <span style="color:var(--c2);">FINDER</span></div>
-                    <div style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.08em; text-transform:uppercase; color:rgba(255,255,255,0.45); margin-top:4px;">Search by username, display name, or nickname (.suser)</div>
-                </div>
-                <button type="button" class="btn btn-ghost-dark" style="padding:6px 12px; font-size:14px;" onclick="closeUserSearchModal()">✕</button>
-            </div>
-
-            <div style="padding:18px 24px; border-bottom:1px solid rgba(255,255,255,0.08); display:flex; flex-direction:column; gap:10px;">
-                <div style="display:flex; gap:10px; flex-wrap:wrap;">
-                    <select id="suser-scope-mode" onchange="toggleSuserScope()" style="width:auto; min-width:170px;">
-                        <option value="all" style="background:#000;">All Servers</option>
-                        <option value="server" style="background:#000;">Specific Server ID</option>
-                    </select>
-                    <input type="text" id="suser-server-id" placeholder="Server ID (e.g. 123456789012345678)" style="display:none; flex:1; min-width:200px;">
-                </div>
-                <div style="display:flex; gap:10px;">
-                    <input type="text" id="suser-query" placeholder="Enter username, display name, or nickname..." onkeydown="if(event.key==='Enter') runGuiUserSearch();" style="flex:1;">
-                    <button type="button" id="suser-submit-btn" class="btn" style="padding:0 22px;" onclick="runGuiUserSearch()">SEARCH</button>
-                </div>
-                <div id="suser-status-line" style="font-family:'Space Grotesk',sans-serif; font-size:11px; letter-spacing:0.06em; text-transform:uppercase; color:rgba(255,255,255,0.5);">Ready — choose scope and enter a name.</div>
-            </div>
-
-            <div id="suser-results" style="padding:18px 24px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; min-height:140px;">
-                <div style="text-align:center; padding:26px 12px; color:rgba(255,255,255,0.38); font-family:'Space Grotesk',sans-serif; font-size:12px; letter-spacing:0.08em; text-transform:uppercase;">Search results will appear here</div>
-            </div>
-        </div>
-    </div>
-
     <!-- Sidebar Menu Placeholder -->
     <div id="sidebar-placeholder"></div>
 
-    <script src="/common/common.js?v=6"></script>
-    <script src="/common/navigationbar.js?v=6"></script>
+    <script src="/common/common.js?v=10"></script>
+    <script src="/common/navigationbar.js?v=7"></script>
     <script src="/common/menue.js?v=6"></script>
 </body>
 </html>
