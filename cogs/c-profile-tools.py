@@ -5,7 +5,6 @@ Hooks: on_user_update, on_guild_member_update, on_presence_update
 """
 
 import re
-import requests
 
 from cogs._shared import (
     ascii_clean,
@@ -18,7 +17,7 @@ from cogs._shared import (
     save_profile_record,
     set_track_profile,
 )
-from utils import discord_api_headers, get_self_id, read_config
+from utils import discord_http_request, get_self_id, read_config
 
 COG = {
     "name": "c-profile-tools",
@@ -34,8 +33,16 @@ def _discord_get(token: str, path: str, bot=None):
     if not token or token == "YOUR_TOKEN_HERE":
         return 401, {"message": "No Discord token configured"}
     try:
-        hdrs = discord_api_headers(token, bot=bot)
-        r = requests.get(f"https://discord.com/api/v10{path}", headers=hdrs, timeout=8)
+        r = discord_http_request(
+            "GET",
+            f"https://discord.com/api/v10{path}",
+            token,
+            content_type=None,
+            bot=bot,
+            respect_cooldown=True,
+            max_wait=4.0,
+            timeout=8,
+        )
         data = r.json() if "json" in (r.headers.get("Content-Type") or "").lower() else {}
         return r.status_code, data if isinstance(data, dict) else {}
     except Exception as e:

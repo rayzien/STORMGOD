@@ -8,10 +8,8 @@ import json
 import re
 from urllib.parse import quote
 
-import requests
-
 from cogs._shared import ascii_clean, clamp_text
-from utils import discord_api_headers, get_self_id, read_config, safe_session_user, write_config
+from utils import discord_http_request, get_self_id, read_config, safe_session_user, write_config
 
 COG = {
     "name": "c-macros",
@@ -27,10 +25,19 @@ def _discord_req(method: str, token: str, path: str, body=None, bot=None):
     if not token or token == "YOUR_TOKEN_HERE":
         return 401, {"message": "No Discord token configured"}
     try:
-        hdrs = discord_api_headers(token, bot=bot)
         url = f"https://discord.com/api/v10{path}"
-        r = requests.request(method.upper(), url, headers=hdrs, json=body, timeout=8)
-        if r.status_code == 204 or not r.text.strip():
+        r = discord_http_request(
+            method.upper(),
+            url,
+            token,
+            content_type=("application/json" if body is not None else None),
+            bot=bot,
+            json=body,
+            respect_cooldown=True,
+            max_wait=4.0,
+            timeout=8,
+        )
+        if r.status_code == 204 or not (getattr(r, "text", "") or "").strip():
             return r.status_code, {}
         data = r.json() if "json" in (r.headers.get("Content-Type") or "").lower() else {}
         return r.status_code, data if isinstance(data, dict) else {}

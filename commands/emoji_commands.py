@@ -5,15 +5,17 @@ import hashlib
 import math
 import threading
 import time
-import requests
 
-from utils import discord_api_headers, normalize_token
+from utils import discord_http_request, extract_guilds_from_session, get_registered_discord_bot, is_safe_rest_mode, normalize_token
 import utils
 
 EMOJI_CACHE = {}  # tok_hash -> {guild_id: [emoji_dict, ...]}
 _EMOJI_META = {}  # tok_hash -> {"ts": float, "guild_names": {gid: name}}
 _EMOJI_LOCK = threading.RLock()
 _CACHE_TTL = 180.0
+_MAX_REST_EMOJI_GUILDS = 25
+_EMOJI_SCAN_DEADLINE_SEC = 25.0
+_EMOJI_PACE_SEC = 0.55
 
 
 def _tok_cache_key(token):
@@ -21,36 +23,81 @@ def _tok_cache_key(token):
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16] if norm else "_anon"
 
 
-def _fetch_guild_emojis(token, guild_id):
-    headers = discord_api_headers(token)
+def _normalize_emoji_items(emojis):
+    result = []
+    for e in emojis or []:
+        if not isinstance(e, dict):
+            continue
+        eid = str(e.get("id") or "")
+        ename = str(e.get("name") or "")
+        if not eid or not ename:
+            continue
+        animated = bool(e.get("animated", False))
+        ext = "gif" if animated else "png"
+        url = f"https://cdn.discordapp.com/emojis/{eid}.{ext}?size=128"
+        result.append({"id": eid, "name": ename, "animated": animated, "url": url})
+    return result
+
+
+def _gateway_emojis_by_guild(token):
+    reg_bot = get_registered_discord_bot(token)
+    if reg_bot is None:
+        return {}
+    gw_guilds = extract_guilds_from_session(getattr(getattr(reg_bot, "gateway", None), "session", None))
+    out = {}
+    for g in gw_guilds:
+        gid = str(g.get("id") or "")
+        em = g.get("emojis") or []
+        if gid and isinstance(em, list) and em:
+            out[gid] = _normalize_emoji_items(em)
+    return out
+
+
+def _fetch_guild_emojis_with_status(token, guild_id):
+    gw_map = _gateway_emojis_by_guild(token)
+    if str(guild_id) in gw_map:
+        return 200, gw_map[str(guild_id)]
     try:
-        r = requests.get(
+        r = discord_http_request(
+            "GET",
             f"https://discord.com/api/v9/guilds/{guild_id}/emojis",
-            headers=headers,
+            token,
+            content_type=None,
+            respect_cooldown=True,
+            max_wait=4.0,
+            respect_circuit=True,
             timeout=10,
         )
-        if r.status_code == 200:
-            emojis = r.json()
-            result = []
-            for e in emojis or []:
-                eid = e.get("id", "")
-                ename = e.get("name", "")
-                if not eid or not ename:
-                    continue
-                animated = e.get("animated", False)
-                ext = "gif" if animated else "png"
-                url = f"https://cdn.discordapp.com/emojis/{eid}.{ext}?size=128"
-                result.append({"id": eid, "name": ename, "animated": animated, "url": url})
-            return result
+        st = int(getattr(r, "status_code", 0) or 0)
+        if st == 200:
+            return 200, _normalize_emoji_items(r.json())
+        return st, []
     except Exception:
-        pass
-    return []
+        return 0, []
+
+
+def _fetch_guild_emojis(token, guild_id):
+    _, items = _fetch_guild_emojis_with_status(token, guild_id)
+    return items
 
 
 def _get_user_guilds(token):
-    headers = discord_api_headers(token)
+    reg_bot = get_registered_discord_bot(token)
+    if reg_bot is not None:
+        gw_guilds = extract_guilds_from_session(getattr(getattr(reg_bot, "gateway", None), "session", None))
+        if gw_guilds:
+            return gw_guilds
     try:
-        r = requests.get("https://discord.com/api/v9/users/@me/guilds", headers=headers, timeout=10)
+        r = discord_http_request(
+            "GET",
+            "https://discord.com/api/v9/users/@me/guilds",
+            token,
+            content_type=None,
+            respect_cooldown=True,
+            max_wait=4.0,
+            respect_circuit=True,
+            timeout=10,
+        )
         if r.status_code == 200:
             return r.json() or []
     except Exception:
@@ -67,6 +114,21 @@ def _build_full_cache(token, force_refresh=False):
         if existing and not force_refresh and (now - float(meta.get("ts") or 0.0)) < _CACHE_TTL:
             return {gid: list(items) for gid, items in existing.items()}
 
+    # 1. Prefer zero-REST emojis straight from Gateway READY session
+    gw_map = _gateway_emojis_by_guild(token)
+    if gw_map:
+        with _EMOJI_LOCK:
+            EMOJI_CACHE[tok_k] = gw_map
+            _EMOJI_META[tok_k] = {"ts": time.time()}
+            return {gid: list(items) for gid, items in gw_map.items()}
+
+    # Safe Mode blocks multi-guild REST emoji crawling while live Gateway runtime is active without emojis
+    reg_bot = get_registered_discord_bot(token)
+    if reg_bot is not None and is_safe_rest_mode(runtime_active=True):
+        with _EMOJI_LOCK:
+            existing = EMOJI_CACHE.get(tok_k) or {}
+            return {gid: list(items) for gid, items in existing.items()}
+
     guilds = _get_user_guilds(token)
     if not guilds:
         with _EMOJI_LOCK:
@@ -74,11 +136,37 @@ def _build_full_cache(token, force_refresh=False):
             if existing:
                 return {gid: list(items) for gid, items in existing.items()}
         return {}
+
     new_map = {}
-    for g in guilds:
-        gid = g.get("id", "")
-        if gid:
-            new_map[gid] = _fetch_guild_emojis(token, gid)
+    deadline = time.monotonic() + _EMOJI_SCAN_DEADLINE_SEC
+    scanned = 0
+    aborted = False
+    for idx, g in enumerate(guilds[:_MAX_REST_EMOJI_GUILDS]):
+        if time.monotonic() >= deadline:
+            break
+        gid = str(g.get("id") or "")
+        if not gid:
+            continue
+        st, items = _fetch_guild_emojis_with_status(token, gid)
+        if st in (401, 403):
+            aborted = True
+            break
+        if st == 429:
+            aborted = True
+            break
+        if st == 200:
+            new_map[gid] = items
+        scanned += 1
+        if idx + 1 < min(len(guilds), _MAX_REST_EMOJI_GUILDS) and (len(guilds) > 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= _EMOJI_PACE_SEC:
+                break
+            time.sleep(_EMOJI_PACE_SEC)
+
+    if aborted and not new_map:
+        with _EMOJI_LOCK:
+            existing = EMOJI_CACHE.get(tok_k) or {}
+            return {gid: list(items) for gid, items in existing.items()}
 
     with _EMOJI_LOCK:
         EMOJI_CACHE[tok_k] = new_map

@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import requests
 
 from cogs._shared import DEFAULT_UA, ascii_clean, clamp_text, safe_public_get, utc_now_str
-from utils import discord_api_headers, get_self_id, read_config, write_config
+from utils import discord_http_request, extract_channels_from_session, extract_guilds_from_session, get_registered_discord_bot, get_self_id, read_config, write_config
 
 COG = {
     "name": "c-recon",
@@ -59,10 +59,20 @@ def _discord_req(method: str, token: str, path: str, params=None, body=None, bot
     if not token or token == "YOUR_TOKEN_HERE":
         return 401, {"message": "No Discord token configured"}
     try:
-        hdrs = discord_api_headers(token, bot=bot)
         url = f"https://discord.com/api/v10{path}"
-        r = requests.request(method.upper(), url, headers=hdrs, params=params, json=body, timeout=10)
-        if r.status_code == 204 or not r.text.strip():
+        r = discord_http_request(
+            method.upper(),
+            url,
+            token,
+            content_type=("application/json" if body is not None else None),
+            bot=bot,
+            params=params,
+            json=body,
+            respect_cooldown=True,
+            max_wait=4.0,
+            timeout=10,
+        )
+        if r.status_code == 204 or not (getattr(r, "text", "") or "").strip():
             return r.status_code, {}
         data = r.json() if "json" in (r.headers.get("Content-Type") or "").lower() else {}
         return r.status_code, data
@@ -117,7 +127,17 @@ def _decode_perm_names(bits: int) -> list:
 
 
 def _resolve_guild_roles_member(token: str, gid: str, uid: str, bot=None):
-    cg, guild = _discord_req("GET", token, f"/guilds/{gid}", bot=bot)
+    reg_bot = bot or get_registered_discord_bot(token)
+    gw_guild = None
+    if reg_bot is not None:
+        for g in extract_guilds_from_session(getattr(getattr(reg_bot, "gateway", None), "session", None)):
+            if str(g.get("id")) == str(gid):
+                gw_guild = g
+                break
+    if gw_guild:
+        cg, guild = 200, gw_guild
+    else:
+        cg, guild = _discord_req("GET", token, f"/guilds/{gid}", bot=bot)
     cr, roles = _discord_req("GET", token, f"/guilds/{gid}/roles", bot=bot)
     cm, member = _discord_req("GET", token, f"/guilds/{gid}/members/{uid}", bot=bot)
     if cg != 200 or not isinstance(guild, dict):

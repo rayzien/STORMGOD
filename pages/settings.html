@@ -78,7 +78,15 @@
                     <div class="sg-access-mode-desc" style="margin-top:8px; font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.52); line-height:1.4;">Private: Only you &amp; allowed IDs can run commands.</div>
                 </div>
 
-                <div class="row-switch sg-search-row" data-search="restrict commands self bot account" style="display:flex; justify-content:space-between; align-items:center; margin-top:20px; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="safe mode gateway server sync anti logout token protection" style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:20px; margin-bottom:15px; padding:10px 12px; background:rgba(0,230,118,0.06); border:1px solid rgba(0,230,118,0.22); border-radius:4px;">
+                    <div style="flex:1; min-width:0;">
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700; color:#fff;">Safe Gateway-Only Server Sync</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.62); line-height:1.35;">Reads servers &amp; channels from Gateway cache only (prevents REST logout/token reset). Run locally or with an alt account on cloud hosts.</span>
+                    </div>
+                    <div class="toggle-switch active" id="safeRestSwitch" onclick="toggleSafeRestMode()"></div>
+                </div>
+
+                <div class="row-switch sg-search-row" data-search="restrict commands self bot account" style="display:flex; justify-content:space-between; align-items:center; margin-top:14px; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Restrict Commands to Self</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Only the bot account can issue commands</span>

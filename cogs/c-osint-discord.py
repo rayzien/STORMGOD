@@ -7,6 +7,7 @@ Hooks: on_user_update, on_guild_member_update
 from datetime import datetime, timezone
 import re
 import threading
+import time
 
 import requests
 
@@ -20,7 +21,7 @@ from cogs._shared import (
     list_profile_changes,
     utc_now_str,
 )
-from utils import discord_api_headers, read_config
+from utils import discord_http_request, read_config
 
 COG = {
     "name": "c-osint-discord",
@@ -58,9 +59,18 @@ def _discord_req(method: str, token: str, path: str, params=None, bot=None):
     if not token or token == "YOUR_TOKEN_HERE":
         return 401, {"message": "No Discord token configured"}
     try:
-        hdrs = discord_api_headers(token, bot=bot)
         url = f"https://discord.com/api/v10{path}"
-        r = requests.request(method.upper(), url, headers=hdrs, params=params, timeout=10)
+        r = discord_http_request(
+            method.upper(),
+            url,
+            token,
+            content_type=None,
+            bot=bot,
+            params=params,
+            respect_cooldown=True,
+            max_wait=4.0,
+            timeout=10,
+        )
         data = r.json() if "json" in (r.headers.get("Content-Type") or "").lower() else {}
         return r.status_code, data
     except Exception as e:
@@ -147,17 +157,24 @@ def handle_heatmap(ctx):
 
     msgs = []
     before_id = None
-    for _ in range(3):
+    deadline = time.monotonic() + 15.0
+    for page_idx in range(3):
+        if time.monotonic() >= deadline:
+            break
         params = {"limit": "100"}
         if before_id:
             params["before"] = before_id
         st, batch = _discord_req("GET", ctx.token, f"/channels/{cid}/messages", params=params, bot=ctx.bot)
+        if st in (401, 403, 429):
+            break
         if st != 200 or not isinstance(batch, list) or not batch:
             break
         msgs.extend(batch)
         before_id = str(batch[-1].get("id") or "")
         if len(batch) < 100 or not before_id:
             break
+        if page_idx < 2 and time.monotonic() + 0.4 < deadline:
+            time.sleep(0.4)
 
     hours = [0] * 24
     matched = 0

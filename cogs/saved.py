@@ -101,7 +101,7 @@ def _fetch_message_from_api(token, channel_id, message_id):
     headers = discord_api_headers(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages/{message_id}"
     try:
-        r = requests.get(url, headers=headers, timeout=10)
+        r = utils.discord_http_request("GET", url, token, headers=headers, content_type=None, timeout=10)
         if r.status_code == 200:
             return r.json()
     except Exception as e:
@@ -118,9 +118,12 @@ def _fetch_latest_channel_message(token, channel_id, exclude_msg_id=None, prefix
     except Exception:
         pass
     try:
-        r = requests.get(
+        r = utils.discord_http_request(
+            "GET",
             f"https://discord.com/api/v9/channels/{channel_id}/messages",
+            token,
             headers=discord_api_headers(token),
+            content_type=None,
             params={"limit": 8},
             timeout=10,
         )

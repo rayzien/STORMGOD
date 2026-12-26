@@ -37,6 +37,10 @@ HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
 _DISCORD_RESP_CACHE = {}  # (tok_hash, cache_key) -> (ts, payload)
 _DISCORD_CACHE_LOCK = threading.RLock()
 _DISCORD_CACHE_TTL = 45.0
+_REST_FAIL_UNTIL = {}      # tok_hash -> expiry timestamp on 401/403
+_REST_GUILDS_LAST = {}     # tok_hash -> last REST /users/@me/guilds timestamp
+_REST_COOLDOWN_SEC = 60.0
+_SNAPSHOT_TTL_SEC = 1800.0
 
 
 def _tok_cache_id(token):
@@ -63,13 +67,62 @@ def _set_discord_cache(token, cache_key, payload):
 
 
 def _invalidate_discord_cache(token=None):
+    utils.clear_discord_rest_state(token)
     with _DISCORD_CACHE_LOCK:
         if token is None:
             _DISCORD_RESP_CACHE.clear()
+            _REST_FAIL_UNTIL.clear()
+            _REST_GUILDS_LAST.clear()
         else:
             th = _tok_cache_id(token)
             for k in [k for k in _DISCORD_RESP_CACHE if k[0] == th]:
                 _DISCORD_RESP_CACHE.pop(k, None)
+            _REST_FAIL_UNTIL.pop(th, None)
+            _REST_GUILDS_LAST.pop(th, None)
+
+
+def _snapshot_file(token):
+    data_dir = os.path.join(utils.BASE_DIR, "data")
+    return os.path.join(data_dir, f"gateway_snapshot_{_tok_cache_id(token)}.json")
+
+
+def _load_snapshot_bucket(token, max_age=_SNAPSHOT_TTL_SEC):
+    path = _snapshot_file(token)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            snap = json.load(f) or {}
+        if not isinstance(snap, dict):
+            return {}
+        if max_age and (time.time() - float(snap.get("ts") or 0.0)) > max_age:
+            return {}
+        return snap
+    except Exception:
+        return {}
+
+
+def _save_snapshot_bucket(token, guilds=None, channels_by_guild=None, user=None):
+    path = _snapshot_file(token)
+    try:
+        with _DISCORD_CACHE_LOCK:
+            snap = _load_snapshot_bucket(token, max_age=0) or {}
+            snap["ts"] = time.time()
+            if isinstance(guilds, list):
+                snap["guilds"] = guilds
+            if isinstance(user, dict) and user.get("id"):
+                snap["user"] = user
+            ch_map = snap.get("channels") if isinstance(snap.get("channels"), dict) else {}
+            if isinstance(channels_by_guild, dict):
+                for gid, clist in channels_by_guild.items():
+                    if str(gid) and isinstance(clist, list):
+                        ch_map[str(gid)] = clist
+            snap["channels"] = ch_map
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=True)
+    except Exception:
+        pass
 
 def load_history():
     if os.path.exists(HISTORY_FILE):
@@ -106,6 +159,9 @@ _loop = None
 _CONFIG_CHANGE_CALLBACK = None
 _PRESENCE_UPDATE_CALLBACK = None
 _GATEWAY_SEARCH_CALLBACK = None
+_GATEWAY_GUILDS_CALLBACK = None
+_GATEWAY_CHANNELS_CALLBACK = None
+_GATEWAY_USER_CALLBACK = None
 _VALID_PRESENCE_STATUSES = ("online", "idle", "dnd", "invisible")
 
 
@@ -125,6 +181,100 @@ def set_gateway_search_callback(cb):
     """Registers a callback returning cached/OP-8 guild members: cb(token, guild_ids, query) -> [(gid, gname, members)]."""
     global _GATEWAY_SEARCH_CALLBACK
     _GATEWAY_SEARCH_CALLBACK = cb
+
+
+def set_gateway_guilds_callback(cb):
+    """Registers a callback returning Gateway READY/cached guilds for a token without REST calls."""
+    global _GATEWAY_GUILDS_CALLBACK
+    _GATEWAY_GUILDS_CALLBACK = cb
+
+
+def set_gateway_channels_callback(cb):
+    """Registers a callback returning Gateway READY/cached channels for (token, guild_id=None)."""
+    global _GATEWAY_CHANNELS_CALLBACK
+    _GATEWAY_CHANNELS_CALLBACK = cb
+
+
+def set_gateway_user_callback(cb):
+    """Registers a callback returning self user profile + settings from Gateway READY memory."""
+    global _GATEWAY_USER_CALLBACK
+    _GATEWAY_USER_CALLBACK = cb
+
+
+def _is_safe_mode_active(cfg=None):
+    runtime_active = (
+        any(cb is not None for cb in (_GATEWAY_GUILDS_CALLBACK, _GATEWAY_CHANNELS_CALLBACK, _GATEWAY_USER_CALLBACK, _GATEWAY_SEARCH_CALLBACK))
+        or bool(ACCOUNTS_STATE.get("configured"))
+    )
+    return utils.is_safe_rest_mode(cfg=cfg, runtime_active=runtime_active)
+
+
+def _gateway_guilds_for_token(token):
+    if _GATEWAY_GUILDS_CALLBACK is not None:
+        try:
+            g = _GATEWAY_GUILDS_CALLBACK(token)
+            if isinstance(g, list) and g:
+                return g
+        except Exception:
+            pass
+    bot = utils.get_registered_discord_bot(token)
+    if bot is not None:
+        g = utils.extract_guilds_from_session(getattr(getattr(bot, "gateway", None), "session", None))
+        if g:
+            return g
+    return []
+
+
+def _gateway_channels_for_token(token, guild_id=None):
+    if _GATEWAY_CHANNELS_CALLBACK is not None:
+        try:
+            c = _GATEWAY_CHANNELS_CALLBACK(token, guild_id)
+            if isinstance(c, list) and c:
+                return c
+        except Exception:
+            pass
+    bot = utils.get_registered_discord_bot(token)
+    if bot is not None:
+        c = utils.extract_channels_from_session(getattr(getattr(bot, "gateway", None), "session", None), guild_id=guild_id)
+        if c:
+            return c
+    return []
+
+
+def _gateway_user_for_token(token):
+    if _GATEWAY_USER_CALLBACK is not None:
+        try:
+            u = _GATEWAY_USER_CALLBACK(token)
+            if isinstance(u, dict) and u.get("id"):
+                return u
+        except Exception:
+            pass
+    bot = utils.get_registered_discord_bot(token)
+    if bot is not None:
+        u = utils.extract_user_from_session(getattr(getattr(bot, "gateway", None), "session", None))
+        if u and u.get("id"):
+            return u
+    return {}
+
+
+def _rest_circuit_blocked(token):
+    if utils.is_discord_rest_circuit_open(token):
+        return True
+    th = _tok_cache_id(token)
+    with _DISCORD_CACHE_LOCK:
+        until = float(_REST_FAIL_UNTIL.get(th) or 0.0)
+    return until > time.time()
+
+
+def _record_rest_status(token, status_code):
+    utils.record_discord_rest_response(token, status_code)
+    th = _tok_cache_id(token)
+    if status_code in (401, 403):
+        with _DISCORD_CACHE_LOCK:
+            _REST_FAIL_UNTIL[th] = time.time() + 180.0
+    elif status_code == 200:
+        with _DISCORD_CACHE_LOCK:
+            _REST_FAIL_UNTIL.pop(th, None)
 
 
 def _notify_config_change(cfg):
@@ -316,11 +466,9 @@ def _build_banner_url(uid, banner_hash):
     return ""
 
 
-def _enrich_user_profile(token, user_data):
-    import requests
+def _enrich_user_profile(token, user_data, safe_mode=False):
     enriched = dict(user_data or {})
     uid = str(enriched.get("id", ""))
-    headers = _discord_headers(token)
 
     enriched["avatar_url"] = _build_avatar_url(uid, enriched.get("avatar"))
     if not enriched.get("banner_url"):
@@ -336,8 +484,11 @@ def _enrich_user_profile(token, user_data):
     enriched.setdefault("presence_status", "online")
     enriched.setdefault("custom_status", None)
 
+    if safe_mode:
+        return enriched
+
     try:
-        sr = requests.get("https://discord.com/api/v9/users/@me/settings", headers=headers, timeout=4)
+        sr = utils.discord_http_request("GET", "https://discord.com/api/v9/users/@me/settings", token, content_type=None, timeout=4)
         if sr.status_code == 200:
             sdata = sr.json() or {}
             if sdata.get("status") in _VALID_PRESENCE_STATUSES:
@@ -349,9 +500,11 @@ def _enrich_user_profile(token, user_data):
 
     if not enriched.get("bio") and uid.isdigit():
         try:
-            pr = requests.get(
+            pr = utils.discord_http_request(
+                "GET",
                 f"https://discord.com/api/v9/users/{uid}/profile?with_mutual_guilds=false",
-                headers=headers,
+                token,
+                content_type=None,
                 timeout=4,
             )
             if pr.status_code == 200:
@@ -655,7 +808,7 @@ async def _ws_handler(websocket):
 
     WS_CLIENTS.add(websocket)
     add_log("Dashboard client connected. STORM GOD (v5.0.0)")
-    add_log("⭐ Support STORMGOD development! Check Premium (/pages/premium.html)")
+    add_log("[*] Support STORMGOD development! Check Premium (/pages/premium.html)")
     try:
         safe_config = _redact_config_for_client(read_config())
         await websocket.send(json.dumps({"type": "config", "data": safe_config}))
@@ -1135,6 +1288,16 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"afk_enabled": False, "afk_msg": "", "custom_phrases": [], "error": str(e)}).encode("utf-8"))
             return
 
+        if self._clean_path() == "/api/commands/reference":
+            try:
+                from commands.help_command import get_commands_reference
+                cfg = read_config()
+                prefix = str(cfg.get("prefix") or ".").strip() or "."
+                self._send_json(200, get_commands_reference(prefix=prefix))
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e), "commands": []})
+            return
+
         if self.path.startswith("/api/commands"):
             self._send_json(200, get_cmd_activity())
             return
@@ -1288,55 +1451,178 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             token = _resolve_request_token(qs)
             force_ref = (qs.get("refresh", [""])[0] or "").strip().lower() in ("1", "true")
+            force_rest = (qs.get("force_rest", [""])[0] or "").strip().lower() in ("1", "true")
+            cache_only = (qs.get("cache_only", [""])[0] or "").strip().lower() in ("1", "true")
             self.send_response(200)
             self.send_header("Content-type", "application/json")
             self.end_headers()
             if not token or token == "YOUR_TOKEN_HERE":
                 self.wfile.write(json.dumps({"error": "No token provided"}).encode("utf-8"))
                 return
-            if not force_ref:
-                cached_guilds = _get_discord_cache(token, "guilds", ttl=120.0)
-                if cached_guilds is not None:
+
+            gw_guilds = _gateway_guilds_for_token(token)
+            if gw_guilds:
+                _set_discord_cache(token, "guilds", gw_guilds)
+                _save_snapshot_bucket(token, guilds=gw_guilds)
+                self.wfile.write(json.dumps(gw_guilds).encode("utf-8"))
+                return
+
+            if not (force_ref and force_rest):
+                cached_guilds = _get_discord_cache(token, "guilds", ttl=900.0)
+                if isinstance(cached_guilds, list) and cached_guilds:
                     self.wfile.write(json.dumps(cached_guilds).encode("utf-8"))
                     return
+                snap = _load_snapshot_bucket(token)
+                if isinstance(snap.get("guilds"), list) and snap["guilds"]:
+                    _set_discord_cache(token, "guilds", snap["guilds"])
+                    self.wfile.write(json.dumps(snap["guilds"]).encode("utf-8"))
+                    return
+
+            if cache_only:
+                self.wfile.write(json.dumps([]).encode("utf-8"))
+                return
+
+            safe_mode = _is_safe_mode_active()
+            if safe_mode and not force_rest:
+                self.wfile.write(json.dumps({
+                    "error": "Waiting for Discord Gateway READY (Safe Mode active — avoiding raw REST /users/@me/guilds to prevent token reset).",
+                    "safe_mode": True,
+                }).encode("utf-8"))
+                return
+
+            if _rest_circuit_blocked(token):
+                self.wfile.write(json.dumps({
+                    "error": "REST server fetch paused after Discord returned 401/403 (protecting token). Update token or wait for Gateway READY.",
+                    "safe_mode": True,
+                }).encode("utf-8"))
+                return
+
+            th = _tok_cache_id(token)
+            with _DISCORD_CACHE_LOCK:
+                last_rest = float(_REST_GUILDS_LAST.get(th) or 0.0)
+                if last_rest and (time.time() - last_rest) < _REST_COOLDOWN_SEC:
+                    cached_guilds = _get_discord_cache(token, "guilds", ttl=3600.0)
+                    if isinstance(cached_guilds, list):
+                        self.wfile.write(json.dumps(cached_guilds).encode("utf-8"))
+                        return
+                    self.wfile.write(json.dumps({
+                        "error": f"Server REST cooldown active ({int(_REST_COOLDOWN_SEC - (time.time() - last_rest))}s remaining to protect your token)."
+                    }).encode("utf-8"))
+                    return
+                _REST_GUILDS_LAST[th] = time.time()
+
             try:
-                import requests
-                r = requests.get(
+                r = utils.discord_http_request(
+                    "GET",
                     "https://discord.com/api/v9/users/@me/guilds",
-                    headers=_discord_headers(token),
+                    token,
+                    content_type=None,
                     timeout=8,
                 )
+                _record_rest_status(token, getattr(r, "status_code", 0))
                 if r.status_code == 200:
-                    try:
-                        _set_discord_cache(token, "guilds", r.json())
-                    except Exception:
-                        pass
-                    self.wfile.write(r.text.encode("utf-8"))
+                    payload = r.json()
+                    if isinstance(payload, list):
+                        _set_discord_cache(token, "guilds", payload)
+                        _save_snapshot_bucket(token, guilds=payload)
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
                 else:
                     self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
             except Exception as e:
                 self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
             return
 
+        if self.path.startswith("/api/discord/all_channels"):
+            qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            token = _resolve_request_token(qs)
+            if not token or token == "YOUR_TOKEN_HERE":
+                self._send_json(200, {"ok": False, "channels": [], "error": "No token provided"})
+                return
+            chans = _gateway_channels_for_token(token, guild_id=None)
+            if chans:
+                by_g = {}
+                for ch in chans:
+                    by_g.setdefault(str(ch.get("guild_id") or ""), []).append(ch)
+                _save_snapshot_bucket(token, channels_by_guild=by_g)
+                self._send_json(200, {"ok": True, "source": "gateway", "channels": chans})
+                return
+            snap = _load_snapshot_bucket(token)
+            ch_map = snap.get("channels") if isinstance(snap.get("channels"), dict) else {}
+            guilds_by_id = {str(g.get("id")): g.get("name", "") for g in (snap.get("guilds") or []) if isinstance(g, dict)}
+            merged = []
+            for gid, clist in ch_map.items():
+                if isinstance(clist, list):
+                    for ch in clist:
+                        if isinstance(ch, dict):
+                            item = dict(ch)
+                            item.setdefault("guild_id", gid)
+                            item.setdefault("guild_name", guilds_by_id.get(gid, gid))
+                            merged.append(item)
+            self._send_json(200, {"ok": True, "source": "cache", "channels": merged})
+            return
+
         if self.path.startswith("/api/discord/channels"):
             qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             guild_id = (qs.get("guild_id", [""])[0] or "").strip()
             token = _resolve_request_token(qs)
+            force_rest = (qs.get("force_rest", [""])[0] or "").strip().lower() in ("1", "true")
+            cache_only = (qs.get("cache_only", [""])[0] or "").strip().lower() in ("1", "true")
             self.send_response(200)
             self.send_header("Content-type", "application/json")
             self.end_headers()
             if not guild_id.isdigit() or not token or token == "YOUR_TOKEN_HERE":
                 self.wfile.write(json.dumps({"error": "Invalid guild_id or token"}).encode("utf-8"))
                 return
+
+            gw_chans = _gateway_channels_for_token(token, guild_id=guild_id)
+            if gw_chans:
+                _set_discord_cache(token, f"channels:{guild_id}", gw_chans)
+                _save_snapshot_bucket(token, channels_by_guild={guild_id: gw_chans})
+                self.wfile.write(json.dumps(gw_chans).encode("utf-8"))
+                return
+
+            cached_ch = _get_discord_cache(token, f"channels:{guild_id}", ttl=600.0)
+            if isinstance(cached_ch, list):
+                self.wfile.write(json.dumps(cached_ch).encode("utf-8"))
+                return
+
+            snap = _load_snapshot_bucket(token)
+            snap_ch = (snap.get("channels") or {}).get(guild_id) if isinstance(snap.get("channels"), dict) else None
+            if isinstance(snap_ch, list) and snap_ch:
+                _set_discord_cache(token, f"channels:{guild_id}", snap_ch)
+                self.wfile.write(json.dumps(snap_ch).encode("utf-8"))
+                return
+
+            if cache_only:
+                self.wfile.write(json.dumps([]).encode("utf-8"))
+                return
+
+            if _is_safe_mode_active() and not force_rest:
+                self.wfile.write(json.dumps({
+                    "error": "Safe Mode active: channel list waits for Discord Gateway READY cache instead of firing REST.",
+                    "safe_mode": True,
+                }).encode("utf-8"))
+                return
+
+            if _rest_circuit_blocked(token):
+                self.wfile.write(json.dumps({"error": "Channel REST paused after Discord 401/403 (protecting token)."}).encode("utf-8"))
+                return
+
             try:
-                import requests
-                r = requests.get(
+                r = utils.discord_http_request(
+                    "GET",
                     f"https://discord.com/api/v9/guilds/{guild_id}/channels",
-                    headers=_discord_headers(token),
+                    token,
+                    content_type=None,
                     timeout=8,
                 )
+                _record_rest_status(token, getattr(r, "status_code", 0))
                 if r.status_code == 200:
-                    self.wfile.write(r.text.encode("utf-8"))
+                    payload = r.json()
+                    if isinstance(payload, list):
+                        _set_discord_cache(token, f"channels:{guild_id}", payload)
+                        _save_snapshot_bucket(token, channels_by_guild={guild_id: payload})
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
                 else:
                     self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
             except Exception as e:
@@ -1366,13 +1652,23 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 _reply_up(200, cached_up)
                 return
 
+            if _rest_circuit_blocked(token):
+                _reply_up(401, {"ok": False, "error": "Discord API paused after 401/403 (protecting token)."})
+                return
+
             try:
-                import requests
-                headers = _discord_headers(token)
                 params = {"with_mutual_guilds": "true"}
                 if guild_id.isdigit():
                     params["guild_id"] = guild_id
-                pr = requests.get(f"https://discord.com/api/v9/users/{uid}/profile", headers=headers, params=params, timeout=8)
+                pr = utils.discord_http_request(
+                    "GET",
+                    f"https://discord.com/api/v9/users/{uid}/profile",
+                    token,
+                    content_type=None,
+                    params=params,
+                    timeout=8,
+                )
+                _record_rest_status(token, getattr(pr, "status_code", 0))
                 user_obj = {}
                 up = {}
                 guild_member = {}
@@ -1386,27 +1682,42 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                     guild_member = pdata.get("guild_member") or {}
                     mutual_raw = pdata.get("mutual_guilds") or []
                     connected = pdata.get("connected_accounts") or []
+                elif pr.status_code in (401, 403, 429):
+                    _reply_up(401 if pr.status_code in (401, 403) else 429, {"ok": False, "error": _format_discord_error(pr)})
+                    return
                 else:
-                    ur = requests.get(f"https://discord.com/api/v9/users/{uid}", headers=headers, timeout=8)
+                    ur = utils.discord_http_request(
+                        "GET",
+                        f"https://discord.com/api/v9/users/{uid}",
+                        token,
+                        content_type=None,
+                        timeout=8,
+                    )
+                    _record_rest_status(token, getattr(ur, "status_code", 0))
                     if ur.status_code != 200:
-                        _reply_up(401 if ur.status_code == 401 else 502, {"ok": False, "error": _format_discord_error(ur)})
+                        _reply_up(401 if ur.status_code in (401, 403) else 502, {"ok": False, "error": _format_discord_error(ur)})
                         return
                     user_obj = ur.json() or {}
 
                 guild_names = {}
                 if mutual_raw:
-                    cached_g = _get_discord_cache(token, "guilds", ttl=120.0)
-                    if isinstance(cached_g, list):
-                        guild_names = {str(g.get("id")): g.get("name") or str(g.get("id")) for g in cached_g if isinstance(g, dict) and g.get("id")}
+                    gw_g = _gateway_guilds_for_token(token)
+                    if gw_g:
+                        guild_names = {str(g.get("id")): g.get("name") or str(g.get("id")) for g in gw_g if g.get("id")}
                     else:
-                        try:
-                            gr = requests.get("https://discord.com/api/v9/users/@me/guilds", headers=headers, timeout=6)
-                            if gr.status_code == 200 and isinstance(gr.json(), list):
-                                g_list = gr.json()
-                                _set_discord_cache(token, "guilds", g_list)
-                                guild_names = {str(g.get("id")): g.get("name") or str(g.get("id")) for g in g_list if g.get("id")}
-                        except Exception:
-                            pass
+                        cached_g = _get_discord_cache(token, "guilds", ttl=900.0)
+                        if isinstance(cached_g, list):
+                            guild_names = {str(g.get("id")): g.get("name") or str(g.get("id")) for g in cached_g if isinstance(g, dict) and g.get("id")}
+                        elif not _is_safe_mode_active() and not _rest_circuit_blocked(token):
+                            try:
+                                gr = utils.discord_http_request("GET", "https://discord.com/api/v9/users/@me/guilds", token, content_type=None, timeout=6)
+                                _record_rest_status(token, getattr(gr, "status_code", 0))
+                                if gr.status_code == 200 and isinstance(gr.json(), list):
+                                    g_list = gr.json()
+                                    _set_discord_cache(token, "guilds", g_list)
+                                    guild_names = {str(g.get("id")): g.get("name") or str(g.get("id")) for g in g_list if g.get("id")}
+                            except Exception:
+                                pass
 
                 mutual_guilds = [
                     {
@@ -1463,15 +1774,26 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             if not uid.isdigit() or not token:
                 self.wfile.write(json.dumps({"error": "Invalid user ID or token"}).encode("utf-8"))
                 return
+            cached_u = _get_discord_cache(token, f"user:{uid}", ttl=120.0)
+            if isinstance(cached_u, dict) and cached_u.get("id"):
+                self.wfile.write(json.dumps(cached_u).encode("utf-8"))
+                return
+            if _rest_circuit_blocked(token):
+                self.wfile.write(json.dumps({"error": "Discord API paused after 401/403 (protecting token)."}).encode("utf-8"))
+                return
             try:
-                import requests
-                r = requests.get(
+                r = utils.discord_http_request(
+                    "GET",
                     f"https://discord.com/api/v9/users/{uid}",
-                    headers=_discord_headers(token),
+                    token,
+                    content_type=None,
                     timeout=8,
                 )
+                _record_rest_status(token, getattr(r, "status_code", 0))
                 if r.status_code == 200:
-                    self.wfile.write(r.text.encode("utf-8"))
+                    payload = r.json()
+                    _set_discord_cache(token, f"user:{uid}", payload)
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
                 else:
                     self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
             except Exception as e:
@@ -1481,6 +1803,7 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/api/discord/me"):
             query_components = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             token = _resolve_request_token(query_components)
+            cache_only = (query_components.get("cache_only", [""])[0] or "").strip().lower() in ("1", "true")
 
             self.send_response(200)
             self.send_header("Content-type", "application/json")
@@ -1490,11 +1813,39 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"error": "No token provided"}).encode("utf-8"))
                 return
 
+            gw_user = _gateway_user_for_token(token)
+            if gw_user:
+                _set_discord_cache(token, "me", gw_user)
+                _save_snapshot_bucket(token, user=gw_user)
+                self.wfile.write(json.dumps(gw_user).encode("utf-8"))
+                return
+
+            safe_mode = _is_safe_mode_active()
+            if safe_mode or cache_only:
+                cached_me = _get_discord_cache(token, "me", ttl=180.0)
+                if isinstance(cached_me, dict) and cached_me.get("id"):
+                    self.wfile.write(json.dumps(cached_me).encode("utf-8"))
+                    return
+                snap_u = _load_snapshot_bucket(token).get("user")
+                if isinstance(snap_u, dict) and snap_u.get("id"):
+                    _set_discord_cache(token, "me", snap_u)
+                    self.wfile.write(json.dumps(snap_u).encode("utf-8"))
+                    return
+                if cache_only:
+                    self.wfile.write(json.dumps({"safe_mode": True, "pending": True}).encode("utf-8"))
+                    return
+
+            if _rest_circuit_blocked(token):
+                self.wfile.write(json.dumps({"error": "Discord API paused after 401/403 (protecting token)."}).encode("utf-8"))
+                return
+
             try:
-                import requests
-                r = requests.get("https://discord.com/api/v9/users/@me", headers=_discord_headers(token), timeout=6)
+                r = utils.discord_http_request("GET", "https://discord.com/api/v9/users/@me", token, content_type=None, timeout=6)
+                _record_rest_status(token, getattr(r, "status_code", 0))
                 if r.status_code == 200:
-                    enriched = _enrich_user_profile(token, r.json())
+                    enriched = _enrich_user_profile(token, r.json(), safe_mode=safe_mode)
+                    _set_discord_cache(token, "me", enriched)
+                    _save_snapshot_bucket(token, user=enriched)
                     self.wfile.write(json.dumps(enriched).encode("utf-8"))
                 else:
                     self.wfile.write(json.dumps({"error": _format_discord_error(r)}).encode("utf-8"))
@@ -1766,8 +2117,11 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 custom_text = str(data.get("custom_status") or "").strip() if custom_provided else None
                 custom_emoji = str(data.get("custom_emoji") or "").strip() if custom_provided else ""
 
-                headers = _discord_headers(token)
                 result = {"ok": True}
+
+                if _rest_circuit_blocked(token):
+                    _send_profile_json(401, {"ok": False, "error": "Discord API paused after 401/403 (protecting token)."})
+                    return
 
                 if status_val is not None or custom_provided:
                     settings_body = {}
@@ -1781,12 +2135,14 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                             settings_body["custom_status"] = cs_obj
                         else:
                             settings_body["custom_status"] = None
-                    sr = requests.patch(
+                    sr = utils.discord_http_request(
+                        "PATCH",
                         "https://discord.com/api/v9/users/@me/settings",
-                        headers=headers,
+                        token,
                         json=settings_body,
                         timeout=8,
                     )
+                    _record_rest_status(token, getattr(sr, "status_code", 0))
                     if sr.status_code != 200:
                         err_code = 401 if sr.status_code == 401 else (400 if sr.status_code == 400 else 502)
                         _send_profile_json(err_code, {"ok": False, "error": _format_discord_error(sr)})
@@ -1807,19 +2163,22 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
 
                 if "bio" in data:
                     bio_val = str(data.get("bio") or "")
-                    br = requests.patch(
+                    br = utils.discord_http_request(
+                        "PATCH",
                         "https://discord.com/api/v9/users/@me/profile",
-                        headers=headers,
+                        token,
                         json={"bio": bio_val},
                         timeout=8,
                     )
                     if br.status_code in (400, 404, 405):
-                        br = requests.patch(
+                        br = utils.discord_http_request(
+                            "PATCH",
                             "https://discord.com/api/v9/users/@me",
-                            headers=headers,
+                            token,
                             json={"bio": bio_val},
                             timeout=8,
                         )
+                    _record_rest_status(token, getattr(br, "status_code", 0))
                     if br.status_code != 200:
                         err_code = 401 if br.status_code == 401 else (400 if br.status_code == 400 else 502)
                         _send_profile_json(err_code, {"ok": False, "error": _format_discord_error(br)})

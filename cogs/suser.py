@@ -127,12 +127,13 @@ def _build_avatar_url(uid, avatar_hash):
 
 
 def _api_get(url, token, params=None, retries=1, cancel_event=None):
+    from utils import discord_http_request
     headers = _headers(token)
     for attempt in range(retries + 1):
         if cancel_event is not None and cancel_event.is_set():
             return None, 0, "Cancelled"
         try:
-            r = requests.get(url, headers=headers, params=params, timeout=REQUEST_TIMEOUT)
+            r = discord_http_request("GET", url, token, headers=headers, content_type=None, params=params, timeout=REQUEST_TIMEOUT)
         except Exception as e:
             return None, 0, str(e)
 
@@ -162,13 +163,14 @@ def _api_get(url, token, params=None, retries=1, cancel_event=None):
 
 
 def _api_post(url, token, json_body, retries=1, cancel_event=None):
+    from utils import discord_http_request
     headers = _headers(token)
     headers["Content-Type"] = "application/json"
     for attempt in range(retries + 1):
         if cancel_event is not None and cancel_event.is_set():
             return None, 0, "Cancelled"
         try:
-            r = requests.post(url, headers=headers, json=json_body, timeout=REQUEST_TIMEOUT)
+            r = discord_http_request("POST", url, token, headers=headers, content_type="application/json", json=json_body, timeout=REQUEST_TIMEOUT)
         except Exception as e:
             return None, 0, str(e)
 
@@ -214,8 +216,18 @@ def _extract_members_from_payload(data):
 
 
 def _fetch_guilds(token, force_refresh=False):
+    from utils import extract_guilds_from_session, get_registered_discord_bot
     tok_h = _tok_key(token)
     now = time.time()
+    bot = get_registered_discord_bot(token)
+    if bot is not None:
+        gw_guilds = extract_guilds_from_session(getattr(getattr(bot, "gateway", None), "session", None))
+        if gw_guilds:
+            guilds = [{"id": str(g["id"]), "name": g.get("name") or "Unknown Server"} for g in gw_guilds]
+            with _CACHE_LOCK:
+                _GUILDS_CACHE[tok_h] = (now, list(guilds))
+            return guilds, 200, ""
+
     if not force_refresh:
         with _CACHE_LOCK:
             cached = _GUILDS_CACHE.get(tok_h)
@@ -436,14 +448,23 @@ def _member_matches_query(member, query_lower):
 
 
 def _search_relationships_and_dms(token, query, cancel_event=None, force_refresh=False):
-    """Searches friends/relationships and DM recipients using cached contacts (max once per 5 min)."""
+    """Searches friends/relationships and DM recipients using Gateway session or cached contacts."""
+    from utils import extract_contacts_from_session, get_registered_discord_bot
     tok_h = _tok_key(token)
     q_low = query.lower()
     now = time.time()
 
     rels = None
     dms = None
-    if not force_refresh:
+    bot = get_registered_discord_bot(token)
+    if bot is not None:
+        gw_rels, gw_dms = extract_contacts_from_session(getattr(getattr(bot, "gateway", None), "session", None))
+        if gw_rels or gw_dms:
+            rels, dms = gw_rels, gw_dms
+            with _CACHE_LOCK:
+                _CONTACTS_CACHE[tok_h] = (now, rels, dms)
+
+    if (rels is None or dms is None) and not force_refresh:
         with _CACHE_LOCK:
             cached = _CONTACTS_CACHE.get(tok_h)
             if cached and (now - cached[0]) < CACHE_TTL_SECONDS:

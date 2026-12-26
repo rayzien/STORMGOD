@@ -562,7 +562,7 @@ nav.scrolled {
 
 .hero-h1 {
     font-family: var(--font-display);
-    font-size: clamp(72px, 14vw, 220px);
+    font-size: clamp(44px, 13vw, 220px);
     line-height: .88;
     letter-spacing: -.01em;
     color: #fff;
@@ -1419,6 +1419,7 @@ input[type="text"]:focus, input[type="password"]:focus, input[type="url"]:focus,
 /* ─── TOGGLE SWITCH ─── */
 .toggle-switch {
     width: 46px; height: 24px;
+    flex-shrink: 0;
     background: rgba(255, 255, 255, 0.08);
     border-radius: 12px;
     cursor: pointer; /* Keep cursor consistent */

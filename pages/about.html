@@ -14,7 +14,7 @@
     <style>
         .about-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
             gap: 1px;
             background: rgba(255,255,255,0.08);
             border: 1px solid rgba(255,255,255,0.08);
@@ -66,6 +66,101 @@
             text-transform: uppercase;
             letter-spacing: 0.06em;
         }
+        .cmd-ref-cats {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin: 14px 0 16px;
+        }
+        .cmd-cat-btn {
+            background: rgba(255,255,255,0.03);
+            border: 1px solid rgba(255,255,255,0.16);
+            color: rgba(255,255,255,0.72);
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            padding: 6px 12px;
+            cursor: pointer;
+            transition: border-color 0.2s, color 0.2s, background 0.2s;
+        }
+        .cmd-cat-btn.active {
+            border-color: var(--c2);
+            color: var(--c2);
+            background: rgba(255, 204, 0, 0.12);
+        }
+        .cmd-ref-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+            gap: 12px;
+        }
+        .cmd-ref-item {
+            min-width: 0;
+            background: rgba(255,255,255,0.025);
+            border: 1px solid rgba(255,255,255,0.1);
+            border-left: 2px solid var(--c2);
+            padding: 14px 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        @media (max-width: 600px) {
+            #hero .cards {
+                grid-template-columns: minmax(0, 1fr);
+            }
+            #hero .card {
+                padding: 24px 16px;
+                min-width: 0;
+            }
+        }
+        .cmd-ref-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .cmd-ref-name {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 15px;
+            font-weight: 700;
+            color: #fff;
+        }
+        .cmd-ref-badge {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            padding: 2px 7px;
+            border: 1px solid rgba(255,255,255,0.22);
+            color: rgba(255,255,255,0.75);
+        }
+        .cmd-ref-ex-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            background: rgba(0,0,0,0.55);
+            border: 1px solid rgba(255,255,255,0.08);
+            padding: 5px 8px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 11px;
+            color: var(--c2);
+            word-break: break-all;
+        }
+        .cmd-copy-btn {
+            flex-shrink: 0;
+            background: rgba(255,255,255,0.06);
+            border: 1px solid rgba(255,255,255,0.2);
+            color: #fff;
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 2px 8px;
+            cursor: pointer;
+        }
     </style>
 </head>
 <body>
@@ -99,11 +194,33 @@
     <div class="scroll-counter"><span id="scrollPct">00</span>%</div>
 
     <!-- ═══ ABOUT SECTION ═══ -->
-    <section id="hero">
+    <section id="hero" style="padding-top:110px;">
         <p class="hero-eyebrow">◈ Information — Overview &amp; Architecture</p>
         <h1 class="hero-h1">PROJECT<br><em>STORMGOD</em></h1>
 
         <div class="cards" style="margin-top:36px;">
+            <!-- Command Search & Examples Explorer -->
+            <div class="card" id="command-reference-card" style="grid-column: 1 / -1; border-top: 2px solid var(--c2);">
+                <div class="card-num">CMD_DOCS</div>
+                <div class="card-icon" style="color:var(--c2);">[::]</div>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:8px;">
+                    <h3 style="margin-bottom:0; color:var(--c2);">Command Search &amp; Examples</h3>
+                    <span id="about-cmd-count" style="font-family:'Space Grotesk',sans-serif; font-size:11px; font-weight:700; letter-spacing:0.1em; text-transform:uppercase; color:rgba(255,255,255,0.65);">LOADING COMMANDS...</span>
+                </div>
+                <p style="margin-bottom:14px; color:rgba(255,255,255,0.7); font-family:'Space Grotesk',sans-serif; font-size:13px; line-height:1.55;">
+                    Search any built-in or modular cog command, alias, category, or keyword to see exact syntax and copy-ready Discord examples.
+                </p>
+
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <input type="search" id="about-cmd-search" placeholder="Search commands, aliases, OSINT, music, examples (e.g. .suser, .mdl, .whois, .exif, .macro, perms)..." oninput="filterAboutCommands()" style="flex:1 1 180px; min-width:0; max-width:100%; margin-bottom:0;">
+                    <button type="button" class="btn btn-ghost-dark" style="padding:10px 16px; font-size:12px;" onclick="clearAboutCommandSearch()">CLEAR</button>
+                </div>
+
+                <div id="about-cmd-categories" class="cmd-ref-cats"></div>
+                <div id="about-cmd-status" style="font-family:'Space Grotesk',sans-serif; font-size:11px; color:rgba(255,255,255,0.52); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:14px;">Loading command reference...</div>
+                <div id="about-cmd-results" class="cmd-ref-grid"></div>
+            </div>
+
             <div class="card" style="grid-column: 1 / -1;">
                 <div class="card-num">ABOUT</div>
                 <div class="card-icon">◈</div>
@@ -139,7 +256,7 @@
                     </div>
                 </div>
 
-                <div style="border-left:2px solid var(--c1); padding-left:15px; margin:22px 0;">
+                <div style="border-left:2px solid var(--c1); padding-left:15px; margin:22px 0; overflow-x:auto;">
                     <div style="font-family:'Space Grotesk',sans-serif; font-weight:700; color:var(--c1); margin-bottom:6px;">Included Plug-and-Play Cogs</div>
                     <table class="about-table">
                         <thead>
@@ -150,6 +267,8 @@
                             <tr><td><span class="about-code">saved</span></td><td><span class="about-code">.save</span>, <span class="about-code">.saved</span></td><td>Save replied-to messages to Supabase / SQLite</td></tr>
                             <tr><td><span class="about-code">likes</span></td><td><span class="about-code">.like</span>, <span class="about-code">.mlike</span>, <span class="about-code">.vlike</span>, <span class="about-code">.liked</span></td><td>Separate liked music &amp; videos database</td></tr>
                             <tr><td><span class="about-code">suser</span></td><td><span class="about-code">.suser</span></td><td>Search users in a single server ID or across all servers</td></tr>
+                            <tr><td><span class="about-code">c-* tools (8 cogs)</span></td><td><span class="about-code">.ascii</span>, <span class="about-code">.crypto</span>, <span class="about-code">.rp</span>, <span class="about-code">.av</span>, <span class="about-code">.macro</span>, <span class="about-code">.translate</span>, <span class="about-code">.perms</span>, <span class="about-code">.calc</span></td><td>Text art, live lookups, presence, profiles, macros, chat utils, recon &amp; productivity</td></tr>
+                            <tr><td><span class="about-code">c-osint-* (4 cogs)</span></td><td><span class="about-code">.snowflake</span>, <span class="about-code">.whois</span>, <span class="about-code">.dns</span>, <span class="about-code">.usercheck</span>, <span class="about-code">.exif</span></td><td>Discord, network/DNS/RDAP, username/identity &amp; media/archive OSINT modules</td></tr>
                             <tr><td><span class="about-code">example</span></td><td><span class="about-code">.hello</span></td><td>Disabled starter template (<span class="about-code">.cog enable example</span>)</td></tr>
                         </tbody>
                     </table>
@@ -204,5 +323,175 @@
     <script src="/common/common.js?v=10"></script>
     <script src="/common/navigationbar.js?v=7"></script>
     <script src="/common/menue.js?v=6"></script>
+    <script>
+        let _aboutCmdRef = { prefix: '.', categories: [], commands: [] };
+        let _aboutActiveCategory = 'ALL';
+
+        function _aboutEsc(s) {
+            return String(s || '').replace(/[&<>"']/g, ch => (
+                { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]
+            ));
+        }
+
+        function setAboutCategory(cat) {
+            _aboutActiveCategory = cat || 'ALL';
+            renderAboutCategoryButtons();
+            filterAboutCommands();
+        }
+
+        function clearAboutCommandSearch() {
+            const inp = document.getElementById('about-cmd-search');
+            if (inp) {
+                inp.value = '';
+                inp.focus();
+            }
+            _aboutActiveCategory = 'ALL';
+            renderAboutCategoryButtons();
+            filterAboutCommands();
+        }
+
+        function renderAboutCategoryButtons() {
+            const host = document.getElementById('about-cmd-categories');
+            if (!host) return;
+            const cats = ['ALL', ...(_aboutCmdRef.categories || [])];
+            host.innerHTML = cats.map(c => {
+                const count = c === 'ALL'
+                    ? _aboutCmdRef.commands.length
+                    : _aboutCmdRef.commands.filter(item => item.category === c).length;
+                const activeCls = _aboutActiveCategory === c ? ' active' : '';
+                return `<button type="button" class="cmd-cat-btn${activeCls}" data-cat="${_aboutEsc(c)}" onclick="setAboutCategory(this.dataset.cat)">${_aboutEsc(c)} (${count})</button>`;
+            }).join('');
+        }
+
+        function _copyAboutExample(btn) {
+            const val = (btn && btn.dataset && btn.dataset.copy) ? btn.dataset.copy : '';
+            if (typeof copyTextValue === 'function') {
+                copyTextValue(val, btn);
+                return;
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(val).catch(() => {});
+            }
+            if (btn) {
+                const orig = btn.textContent;
+                btn.textContent = 'COPIED';
+                setTimeout(() => { btn.textContent = orig; }, 1200);
+            }
+        }
+
+        function filterAboutCommands() {
+            const inp = document.getElementById('about-cmd-search');
+            const statusEl = document.getElementById('about-cmd-status');
+            const resultsEl = document.getElementById('about-cmd-results');
+            const countEl = document.getElementById('about-cmd-count');
+            if (!resultsEl) return;
+
+            const allCmds = Array.isArray(_aboutCmdRef.commands) ? _aboutCmdRef.commands : [];
+            const prefix = String(_aboutCmdRef.prefix || '.');
+            const rawQ = String((inp && inp.value) || '').trim().toLowerCase();
+            const q = (prefix && rawQ.startsWith(prefix.toLowerCase())) ? rawQ.slice(prefix.length).trim() : (rawQ.startsWith('.') ? rawQ.slice(1).trim() : rawQ);
+
+            const filtered = allCmds.filter(item => {
+                if (_aboutActiveCategory !== 'ALL' && item.category !== _aboutActiveCategory) {
+                    return false;
+                }
+                if (!rawQ) return true;
+                const hay = [
+                    item.name,
+                    prefix + item.name,
+                    ...(item.aliases || []),
+                    ...(item.aliases || []).map(a => prefix + a),
+                    item.category,
+                    item.cog || '',
+                    item.desc || '',
+                    item.usage || '',
+                    ...(item.examples || []),
+                ].join(' ').toLowerCase();
+                return hay.includes(rawQ) || (q && hay.includes(q));
+            });
+
+            if (countEl) {
+                countEl.textContent = `${filtered.length} / ${allCmds.length} COMMANDS`;
+            }
+            if (statusEl) {
+                if (rawQ) {
+                    statusEl.textContent = `Matched ${filtered.length} command(s) for "${rawQ}" in ${_aboutActiveCategory}`;
+                } else {
+                    statusEl.textContent = `Showing ${filtered.length} command(s) in ${_aboutActiveCategory} (active prefix: ${prefix})`;
+                }
+            }
+
+            if (!filtered.length) {
+                resultsEl.innerHTML = `<div style="grid-column:1/-1; padding:18px; border:1px solid rgba(255,255,255,0.12); background:rgba(255,255,255,0.02); color:rgba(255,255,255,0.7); font-family:'Space Grotesk',sans-serif; font-size:13px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+                    <span>No commands matched "${_aboutEsc(rawQ || _aboutActiveCategory)}". Try keywords like <strong style="color:var(--c2);">music</strong>, <strong style="color:var(--c2);">suser</strong>, <strong style="color:var(--c2);">whois</strong>, or <strong style="color:var(--c2);">purge</strong>.</span>
+                    <button type="button" class="btn btn-ghost-dark" style="padding:5px 12px; font-size:11px;" onclick="clearAboutCommandSearch()">RESET FILTER</button>
+                </div>`;
+                return;
+            }
+
+            resultsEl.innerHTML = filtered.map(item => {
+                const aliases = (item.aliases || []).length
+                    ? `<div style="font-family:'Space Grotesk',sans-serif; font-size:11px; color:rgba(255,255,255,0.52);">Aliases: ${item.aliases.map(a => `<span class="about-code">${_aboutEsc(prefix + a)}</span>`).join(' ')}</div>`
+                    : '';
+                const ownerBadge = item.owner_only
+                    ? `<span class="cmd-ref-badge" style="border-color:var(--c1); color:var(--c1);">OWNER ONLY</span>`
+                    : '';
+                const srcText = item.cog ? `COG: ${item.cog}` : 'BUILT-IN';
+                const srcColor = item.cog_status === 'DISABLED' ? 'var(--c1)' : (item.cog ? 'var(--c2)' : '#00e676');
+                const examplesHtml = (item.examples || []).map(ex => `
+                    <div class="cmd-ref-ex-row">
+                        <span>${_aboutEsc(ex)}</span>
+                        <button type="button" class="cmd-copy-btn" data-copy="${_aboutEsc(ex)}" onclick="_copyAboutExample(this)">COPY</button>
+                    </div>`).join('');
+
+                return `
+                    <div class="cmd-ref-item" data-cmd="${_aboutEsc(item.name)}">
+                        <div class="cmd-ref-top">
+                            <span class="cmd-ref-name">${_aboutEsc(prefix + item.name)}</span>
+                            <div style="display:flex; gap:5px; flex-wrap:wrap; justify-content:flex-end;">
+                                <span class="cmd-ref-badge">${_aboutEsc(item.category)}</span>
+                                <span class="cmd-ref-badge" style="border-color:${srcColor}; color:${srcColor};">${_aboutEsc(srcText)}</span>
+                                ${ownerBadge}
+                            </div>
+                        </div>
+                        <div style="font-family:'Space Grotesk',sans-serif; font-size:12px; color:rgba(255,255,255,0.84); line-height:1.45;">${_aboutEsc(item.desc)}</div>
+                        ${aliases}
+                        <div>
+                            <div style="font-family:'Space Grotesk',sans-serif; font-size:10px; font-weight:700; letter-spacing:0.1em; color:rgba(255,255,255,0.45); text-transform:uppercase; margin-bottom:4px;">Usage Syntax</div>
+                            <div class="about-code" style="display:block; padding:5px 8px; word-break:break-word;">${_aboutEsc(item.usage)}</div>
+                        </div>
+                        <div>
+                            <div style="font-family:'Space Grotesk',sans-serif; font-size:10px; font-weight:700; letter-spacing:0.1em; color:rgba(255,255,255,0.45); text-transform:uppercase; margin-bottom:4px;">Examples</div>
+                            <div style="display:flex; flex-direction:column; gap:4px;">${examplesHtml}</div>
+                        </div>
+                    </div>`;
+            }).join('');
+        }
+
+        async function loadAboutCommandReference() {
+            const statusEl = document.getElementById('about-cmd-status');
+            try {
+                const req = typeof fetchWithTimeout === 'function'
+                    ? fetchWithTimeout('/api/commands/reference', {}, 10000)
+                    : fetch('/api/commands/reference');
+                const res = await req;
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+                if (!data || !Array.isArray(data.commands)) {
+                    throw new Error((data && data.error) || 'Invalid command reference response');
+                }
+                _aboutCmdRef = data;
+                renderAboutCategoryButtons();
+                filterAboutCommands();
+            } catch (err) {
+                if (statusEl) {
+                    statusEl.style.color = 'var(--c1)';
+                    statusEl.textContent = `[!] Failed to load command reference: ${err && err.message ? err.message : err}`;
+                }
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', loadAboutCommandReference);
+    </script>
 </body>
 </html>

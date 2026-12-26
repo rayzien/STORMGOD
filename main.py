@@ -1,9 +1,10 @@
 import json
-import threading
 import os
-import time
-import sys
+import random
 import subprocess
+import sys
+import threading
+import time
 import uuid
 from dotenv import load_dotenv
 
@@ -37,7 +38,20 @@ if DEPENDENCIES_INSTALLED:
     import spawner
     import interaction_handler
     import web_server
-from utils import DEFAULT_DISCORD_BUILD_NUM, DISCORD_USER_AGENT, is_token_key, normalize_token, patch_discum_types, safe_session_user
+from utils import (
+    DEFAULT_DISCORD_BUILD_NUM,
+    DISCORD_USER_AGENT,
+    extract_channels_from_session,
+    extract_contacts_from_session,
+    extract_guilds_from_session,
+    extract_user_from_session,
+    is_token_key,
+    normalize_token,
+    patch_discum_types,
+    register_discord_client,
+    safe_session_user,
+    unregister_discord_client,
+)
 
 
 def create_discum_client(token):
@@ -50,6 +64,16 @@ def create_discum_client(token):
         user_agent=DISCORD_USER_AGENT,
         log=False,
     )
+
+
+def compute_reconnect_delay(failures, uptime_sec=0.0, base=5.0, cap=60.0, jitter_frac=0.2):
+    """Exponential reconnect delay with jitter that resets cleanly after healthy sessions."""
+    effective_failures = 0 if float(uptime_sec or 0.0) >= 45.0 else max(0, int(failures or 0))
+    delay = min(float(cap), float(base) * (2 ** min(effective_failures, 6)))
+    jf = max(0.0, float(jitter_frac or 0.0))
+    if jf > 0.0:
+        delay *= random.uniform(1.0 - jf, 1.0 + jf)
+    return max(1.0, round(delay, 3))
 
 
 def desired_tokens_from_config(config):
@@ -149,6 +173,48 @@ class TokenRuntimeManager:
             except Exception:
                 pass
         return updated
+
+    def _active_token_gateways(self, token):
+        tok = normalize_token(token)
+        if not tok:
+            return []
+        with self._lock:
+            return [
+                e.get("gateway") for e in self._slots.values()
+                if e.get("token") == tok and not e["stop_event"].is_set() and e.get("gateway") is not None
+            ]
+
+    def get_session_guilds(self, token):
+        """Returns normalized guild list from active Gateway session memory without REST calls."""
+        for gw in self._active_token_gateways(token):
+            guilds = extract_guilds_from_session(getattr(gw, "session", None))
+            if guilds:
+                return guilds
+        return []
+
+    def get_session_channels(self, token, guild_id=None):
+        """Returns normalized REST-compatible channels from active Gateway session memory."""
+        for gw in self._active_token_gateways(token):
+            chans = extract_channels_from_session(getattr(gw, "session", None), guild_id=guild_id)
+            if chans:
+                return chans
+        return []
+
+    def get_session_user(self, token):
+        """Returns self user + presence/settings from active Gateway session memory."""
+        for gw in self._active_token_gateways(token):
+            usr = extract_user_from_session(getattr(gw, "session", None))
+            if usr and usr.get("id"):
+                return usr
+        return {}
+
+    def get_session_contacts(self, token):
+        """Returns (relationships, dms) from active Gateway session memory."""
+        for gw in self._active_token_gateways(token):
+            rels, dms = extract_contacts_from_session(getattr(gw, "session", None))
+            if rels or dms:
+                return rels, dms
+        return [], []
 
     @staticmethod
     def _safe_session_guilds(gw):
@@ -518,6 +584,7 @@ def main_worker():
         try:
             web_server.add_log(f"Booting node #{slot_id}...")
             bot = create_discum_client(token)
+            register_discord_client(token, bot)
             if stop_event.is_set():
                 return None, False
 
@@ -601,7 +668,9 @@ def main_worker():
             spawner.setup(bot, token, stop_event=stop_event)
 
             web_server.add_log(f"Node #{slot_id} awaiting Discord READY...")
+            consecutive_failures = 0
             while not stop_event.is_set():
+                attempt_started = time.monotonic()
                 bot.gateway._last_close_event = None
                 try:
                     bot.gateway.run(auto_reconnect=False)
@@ -609,11 +678,13 @@ def main_worker():
                     if not stop_event.is_set():
                         web_server.add_log(f"Node #{slot_id} gateway notice: {gw_err}")
 
+                uptime_sec = time.monotonic() - attempt_started
                 close_event = getattr(bot.gateway, "_last_close_event", None) or {}
-                if close_event.get("code") == 4004:
-                    reason = close_event.get("reason") or "Authentication failed."
+                close_code = close_event.get("code")
+                if close_code in (4004, 4013, 4014):
+                    reason = close_event.get("reason") or "Authentication or Gateway intent rejected."
                     web_server.add_log(
-                        f"Node #{slot_id} rejected by Discord (4004: {reason}). Update with an active user token."
+                        f"Node #{slot_id} rejected by Discord ({close_code}: {reason}). Update with an active user token."
                     )
                     auth_failed = True
                     break
@@ -626,11 +697,18 @@ def main_worker():
 
                 if stop_event.is_set():
                     break
+                delay = compute_reconnect_delay(consecutive_failures, uptime_sec=uptime_sec)
+                consecutive_failures = 1 if uptime_sec >= 45.0 else (consecutive_failures + 1)
+                web_server.add_log(f"Node #{slot_id} gateway disconnected; waiting {delay:.1f}s before reconnect.")
                 bot.gateway.resetSession()
-                stop_event.wait(5.0)
+                stop_event.wait(delay)
         except Exception as e:
             web_server.add_log(f"NODE CRASHED (#{slot_id}): {e}")
         finally:
+            try:
+                unregister_discord_client(token, bot)
+            except Exception:
+                pass
             try:
                 from commands.voice_engine import VOICE_MANAGER
                 VOICE_MANAGER.leave_vc(token)
@@ -665,6 +743,9 @@ def main_worker():
     web_server.set_config_change_callback(lambda _cfg: wake_event.set())
     web_server.set_presence_update_callback(manager.update_presence)
     web_server.set_gateway_search_callback(manager.search_guild_members)
+    web_server.set_gateway_guilds_callback(manager.get_session_guilds)
+    web_server.set_gateway_channels_callback(manager.get_session_channels)
+    web_server.set_gateway_user_callback(manager.get_session_user)
 
     import awake_engine
     awake_engine.AWAKE_MANAGER.attach_broadcast(
@@ -713,7 +794,7 @@ def main_worker():
             print(f"[{PROJECT_NAME}] Waiting for user token to be configured in config.txt or Web UI...")
     else:
         web_server.add_log(f"Detected {len(desired)} token account(s). Launching STORMGOD engine instances...")
-        web_server.add_log("⭐ Support STORMGOD development! Check the Premium tab.")
+        web_server.add_log("[*] Support STORMGOD development! Check the Premium tab.")
 
     manager.reconcile(config)
 
@@ -734,6 +815,9 @@ def main_worker():
         except Exception:
             pass
         web_server.set_gateway_search_callback(None)
+        web_server.set_gateway_guilds_callback(None)
+        web_server.set_gateway_channels_callback(None)
+        web_server.set_gateway_user_callback(None)
         web_server.set_presence_update_callback(None)
         manager.stop_all()
         if shutdown_event.is_set():

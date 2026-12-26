@@ -4,9 +4,8 @@ commands/sticker_commands.py — Sticker Collection Manager for STORM GOD (Pure 
 import json
 import os
 import threading
-import requests
 
-from utils import BASE_DIR, discord_api_headers, normalize_token
+from utils import BASE_DIR, discord_api_headers, discord_http_request, extract_guilds_from_session, get_registered_discord_bot, normalize_token
 import utils
 
 STICKER_FILE = os.path.join(BASE_DIR, "sticker_collection.json")
@@ -82,10 +81,19 @@ def handle_add_sticker(bot, token, channel_id, args, guild_id):
     headers = discord_api_headers(tok)
 
     try:
-        guild_r = requests.get(f"https://discord.com/api/v9/guilds/{guild_id}", headers=headers, timeout=10)
-        guild_name = guild_r.json().get("name", "Unknown Server") if guild_r.status_code == 200 else "Unknown Server"
+        guild_name = "Unknown Server"
+        reg_bot = get_registered_discord_bot(tok)
+        if reg_bot is not None:
+            for g in extract_guilds_from_session(getattr(getattr(reg_bot, "gateway", None), "session", None)):
+                if str(g.get("id")) == str(guild_id) and g.get("name"):
+                    guild_name = str(g["name"])
+                    break
+        if guild_name == "Unknown Server":
+            guild_r = discord_http_request("GET", f"https://discord.com/api/v9/guilds/{guild_id}", tok, headers=headers, content_type=None, timeout=10)
+            if guild_r.status_code == 200:
+                guild_name = guild_r.json().get("name", "Unknown Server")
 
-        r = requests.get(f"https://discord.com/api/v9/guilds/{guild_id}/stickers", headers=headers, timeout=10)
+        r = discord_http_request("GET", f"https://discord.com/api/v9/guilds/{guild_id}/stickers", tok, headers=headers, content_type=None, timeout=10)
         if r.status_code != 200:
             lines = [
                 "STICKER FETCH FAILED",

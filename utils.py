@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 import base64
+import hashlib
 import json
 import os
 import tempfile
@@ -20,6 +21,345 @@ DISCORD_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 DEFAULT_DISCORD_BUILD_NUM = 365800
+DEFAULT_REST_CIRCUIT_SEC = 180.0
+_CLIENT_REGISTRY_LOCK = threading.RLock()
+_REGISTERED_BOTS = {}  # sha256(token)[:16] -> bot instance
+_REST_COOLDOWN_UNTIL = {}  # token_hash -> epoch timestamp
+_REST_CIRCUIT_UNTIL = {}   # token_hash -> epoch timestamp
+_REST_LAST_REQ_TS = {}     # token_hash -> last monotonic timestamp
+
+_CHANNEL_TYPE_NAME_MAP = {
+    "guild_text": 0,
+    "text": 0,
+    "dm": 1,
+    "guild_voice": 2,
+    "voice": 2,
+    "group_dm": 3,
+    "guild_category": 4,
+    "category": 4,
+    "guild_news": 5,
+    "news": 5,
+    "guild_store": 6,
+    "guild_news_thread": 10,
+    "guild_public_thread": 11,
+    "guild_private_thread": 12,
+    "guild_stage_voice": 13,
+    "stage_voice": 13,
+    "guild_directory": 14,
+    "guild_forum": 15,
+    "guild_media": 16,
+}
+
+
+def _token_hash(token):
+    return hashlib.sha256(normalize_token(token).encode("utf-8")).hexdigest()[:16]
+
+
+def clear_discord_rest_state(token=None):
+    """Clears global REST cooldown and 401/403 circuit-breaker state for a token (or all tokens)."""
+    with _CLIENT_REGISTRY_LOCK:
+        if token is None:
+            _REST_COOLDOWN_UNTIL.clear()
+            _REST_CIRCUIT_UNTIL.clear()
+            _REST_LAST_REQ_TS.clear()
+            return
+        key = _token_hash(token)
+        _REST_COOLDOWN_UNTIL.pop(key, None)
+        _REST_CIRCUIT_UNTIL.pop(key, None)
+        _REST_LAST_REQ_TS.pop(key, None)
+
+
+def get_discord_rest_cooldown(token):
+    """Returns remaining seconds before REST requests for this token should resume after 429/rate limit."""
+    tok = normalize_token(token)
+    if not tok:
+        return 0.0
+    key = _token_hash(tok)
+    with _CLIENT_REGISTRY_LOCK:
+        until = float(_REST_COOLDOWN_UNTIL.get(key) or 0.0)
+    return max(0.0, until - time.time())
+
+
+def is_discord_rest_circuit_open(token):
+    """Returns True while a token is temporarily paused after receiving HTTP 401/403."""
+    tok = normalize_token(token)
+    if not tok:
+        return False
+    key = _token_hash(tok)
+    with _CLIENT_REGISTRY_LOCK:
+        until = float(_REST_CIRCUIT_UNTIL.get(key) or 0.0)
+    return until > time.time()
+
+
+def record_discord_rest_response(token, status_code, headers=None, json_data=None):
+    """Records HTTP 401/403 circuit breaks and 429/X-RateLimit-Reset-After cooldown windows per token."""
+    tok = normalize_token(token)
+    if not tok:
+        return
+    key = _token_hash(tok)
+    now = time.time()
+    code = int(status_code or 0)
+    with _CLIENT_REGISTRY_LOCK:
+        if code in (401, 403):
+            _REST_CIRCUIT_UNTIL[key] = now + DEFAULT_REST_CIRCUIT_SEC
+            return
+        if code in (200, 201, 204):
+            _REST_CIRCUIT_UNTIL.pop(key, None)
+        if code == 429:
+            retry_s = 1.5
+            try:
+                if isinstance(json_data, Mapping) and json_data.get("retry_after") is not None:
+                    retry_s = float(json_data.get("retry_after"))
+                elif isinstance(headers, Mapping):
+                    hdr_ra = headers.get("Retry-After") or headers.get("retry-after") or headers.get("X-RateLimit-Reset-After")
+                    if hdr_ra is not None:
+                        retry_s = float(hdr_ra)
+            except Exception:
+                retry_s = 1.5
+            retry_s = min(60.0, max(0.05, retry_s))
+            _REST_COOLDOWN_UNTIL[key] = max(float(_REST_COOLDOWN_UNTIL.get(key) or 0.0), now + retry_s)
+            return
+        if isinstance(headers, Mapping):
+            rem = headers.get("X-RateLimit-Remaining")
+            if rem is not None and str(rem).strip() == "0":
+                try:
+                    rst = float(headers.get("X-RateLimit-Reset-After") or 1.0)
+                except Exception:
+                    rst = 1.0
+                rst = min(15.0, max(0.1, rst))
+                _REST_COOLDOWN_UNTIL[key] = max(float(_REST_COOLDOWN_UNTIL.get(key) or 0.0), now + rst)
+
+
+def _make_synthetic_rest_response(status_code, message, retry_after=0.0):
+    from types import SimpleNamespace
+    payload = {"message": message}
+    if retry_after > 0:
+        payload["retry_after"] = round(float(retry_after), 3)
+    return SimpleNamespace(
+        status_code=int(status_code),
+        headers={"Content-Type": "application/json"},
+        text=json.dumps(payload),
+        json=lambda p=payload: dict(p),
+    )
+
+
+def register_discord_client(token, bot):
+    """Associates an active discum/Gateway client and its requests Session with a user token."""
+    tok = normalize_token(token)
+    if not tok or bot is None:
+        return
+    with _CLIENT_REGISTRY_LOCK:
+        _REGISTERED_BOTS[_token_hash(tok)] = bot
+    clear_discord_rest_state(tok)
+
+
+def unregister_discord_client(token, bot=None):
+    """Removes a registered client for a token (only if it matches bot when provided)."""
+    tok = normalize_token(token)
+    if not tok:
+        return
+    key = _token_hash(tok)
+    with _CLIENT_REGISTRY_LOCK:
+        cur = _REGISTERED_BOTS.get(key)
+        if cur is not None and (bot is None or cur is bot):
+            _REGISTERED_BOTS.pop(key, None)
+
+
+def get_registered_discord_bot(token):
+    """Returns the registered live bot/Gateway client for a token, or None."""
+    tok = normalize_token(token)
+    if not tok:
+        return None
+    with _CLIENT_REGISTRY_LOCK:
+        return _REGISTERED_BOTS.get(_token_hash(tok))
+
+
+def is_safe_rest_mode(cfg=None, runtime_active=False):
+    """Returns True when Gateway-first / low-REST protection should avoid REST scraping endpoints."""
+    config = cfg if isinstance(cfg, Mapping) else read_config()
+    raw = str(config.get("safe_rest_mode", "") or "").strip().lower()
+    if raw in ("false", "0", "no", "off"):
+        return False
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    return bool(runtime_active)
+
+
+def _normalize_channel_type(raw_type):
+    if isinstance(raw_type, int):
+        return raw_type
+    s = str(raw_type or "").strip()
+    if s.isdigit():
+        return int(s)
+    low = s.lower()
+    if low in _CHANNEL_TYPE_NAME_MAP:
+        return _CHANNEL_TYPE_NAME_MAP[low]
+    if low.startswith("type_") and low[5:].isdigit():
+        return int(low[5:])
+    return 0
+
+
+def _session_settings_maps(session_obj):
+    if session_obj is None:
+        return {}, {}
+    sr = getattr(session_obj, "settings_ready", None)
+    if isinstance(sr, dict) and sr:
+        srs = getattr(session_obj, "settings_ready_supp", None)
+        return sr, (srs if isinstance(srs, dict) else {})
+    # Fallback for simple test doubles exposing properties directly
+    out = {}
+    for attr in ("user", "guilds", "relationships", "userSettings", "DMs"):
+        try:
+            val = getattr(session_obj, attr, None)
+            key = {"userSettings": "user_settings", "DMs": "private_channels"}.get(attr, attr)
+            if isinstance(val, dict):
+                out[key] = val
+        except Exception:
+            pass
+    return out, {}
+
+
+def extract_guilds_from_session(session_obj):
+    """Extracts REST-compatible guild summaries from an active Gateway session without HTTP calls."""
+    sr, _ = _session_settings_maps(session_obj)
+    raw_guilds = sr.get("guilds")
+    if isinstance(raw_guilds, list):
+        items = raw_guilds
+    elif isinstance(raw_guilds, dict):
+        items = list(raw_guilds.values())
+    else:
+        return []
+    out = []
+    for g in items:
+        if not isinstance(g, dict) or g.get("removed") or g.get("unavailable"):
+            continue
+        props = g.get("properties") if isinstance(g.get("properties"), dict) else {}
+        gid = str(g.get("id") or props.get("id") or "").strip()
+        if not gid:
+            continue
+        name = str(g.get("name") or props.get("name") or f"Server {gid}")
+        icon = g.get("icon") if g.get("icon") is not None else props.get("icon")
+        emojis_raw = g.get("emojis") or {}
+        if isinstance(emojis_raw, dict):
+            emojis_list = [e for e in emojis_raw.values() if isinstance(e, dict)]
+        elif isinstance(emojis_raw, list):
+            emojis_list = [e for e in emojis_raw if isinstance(e, dict)]
+        else:
+            emojis_list = []
+        out.append({
+            "id": gid,
+            "name": name,
+            "icon": icon,
+            "owner_id": str(g.get("owner_id") or props.get("owner_id") or ""),
+            "member_count": int(g.get("member_count") or 0),
+            "vanity_url_code": g.get("vanity_url_code") or props.get("vanity_url_code"),
+            "emojis": emojis_list,
+            "source": "gateway",
+        })
+    return out
+
+
+def extract_channels_from_session(session_obj, guild_id=None):
+    """Extracts REST-compatible channel dicts from a Gateway session (converting discum string types)."""
+    sr, _ = _session_settings_maps(session_obj)
+    raw_guilds = sr.get("guilds")
+    if not isinstance(raw_guilds, (dict, list)):
+        return []
+    guild_objs = raw_guilds.values() if isinstance(raw_guilds, dict) else raw_guilds
+    target_gid = str(guild_id or "").strip()
+    out = []
+    for g in guild_objs:
+        if not isinstance(g, dict) or g.get("removed") or g.get("unavailable"):
+            continue
+        props = g.get("properties") if isinstance(g.get("properties"), dict) else {}
+        gid = str(g.get("id") or props.get("id") or "").strip()
+        if not gid or (target_gid and gid != target_gid):
+            continue
+        gname = str(g.get("name") or props.get("name") or f"Server {gid}")
+        raw_ch = g.get("channels") or {}
+        ch_items = raw_ch.values() if isinstance(raw_ch, dict) else (raw_ch if isinstance(raw_ch, list) else [])
+        for c in ch_items:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or "").strip()
+            if not cid:
+                continue
+            out.append({
+                "id": cid,
+                "guild_id": gid,
+                "guild_name": gname,
+                "name": str(c.get("name") or cid),
+                "type": _normalize_channel_type(c.get("type")),
+                "position": int(c.get("position") or 0),
+                "parent_id": str(c.get("parent_id") or "") or None,
+                "topic": c.get("topic") or "",
+                "source": "gateway",
+            })
+    out.sort(key=lambda c: (str(c.get("guild_name") or "").lower(), int(c.get("position") or 0), str(c.get("name") or "").lower()))
+    return out
+
+
+def extract_user_from_session(session_obj):
+    """Extracts /api/discord/me compatible self user profile from an active Gateway session."""
+    sr, _ = _session_settings_maps(session_obj)
+    user = sr.get("user")
+    if not isinstance(user, dict) or not user.get("id"):
+        return {}
+    uid = str(user.get("id"))
+    us = sr.get("user_settings") if isinstance(sr.get("user_settings"), dict) else {}
+    av = str(user.get("avatar") or "")
+    bn = str(user.get("banner") or "")
+    accent_int = user.get("accent_color")
+    avatar_url = (
+        f"https://cdn.discordapp.com/avatars/{uid}/{av}.{'gif' if av.startswith('a_') else 'png'}?size=128"
+        if av else f"https://cdn.discordapp.com/embed/avatars/{(int(uid) >> 22) % 6 if uid.isdigit() else 0}.png"
+    )
+    banner_url = f"https://cdn.discordapp.com/banners/{uid}/{bn}.{'gif' if bn.startswith('a_') else 'png'}?size=600" if bn else ""
+    out = dict(user)
+    out["id"] = uid
+    out["avatar_url"] = avatar_url
+    out["banner_url"] = banner_url
+    out["accent_color_hex"] = f"#{accent_int:06x}" if isinstance(accent_int, int) else str(user.get("banner_color") or "")
+    out["bio"] = str(user.get("bio") or "")
+    status_val = str(us.get("status") or "online").lower()
+    out["presence_status"] = status_val if status_val in ("online", "idle", "dnd", "invisible") else "online"
+    out["custom_status"] = us.get("custom_status") if "custom_status" in us else None
+    out["source"] = "gateway"
+    return out
+
+
+def extract_contacts_from_session(session_obj):
+    """Extracts (relationships_list, dm_channels_list) from Gateway session memory."""
+    sr, _ = _session_settings_maps(session_obj)
+    raw_rels = sr.get("relationships") or {}
+    rel_items = raw_rels.values() if isinstance(raw_rels, dict) else (raw_rels if isinstance(raw_rels, list) else [])
+    rels = []
+    for r in rel_items:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        user_obj = r.get("user") if isinstance(r.get("user"), dict) else {
+            "id": str(r.get("id")),
+            "username": r.get("username") or "",
+            "global_name": r.get("global_name") or "",
+            "avatar": r.get("avatar"),
+        }
+        rels.append({"id": str(r.get("id")), "type": r.get("type", 1), "user": user_obj})
+
+    raw_dms = sr.get("private_channels") or {}
+    dm_items = raw_dms.values() if isinstance(raw_dms, dict) else (raw_dms if isinstance(raw_dms, list) else [])
+    dms = []
+    for dm in dm_items:
+        if not isinstance(dm, dict) or not dm.get("id"):
+            continue
+        rec_raw = dm.get("recipients") or {}
+        if isinstance(rec_raw, dict):
+            recs = [v for v in rec_raw.values() if isinstance(v, dict)]
+        elif isinstance(rec_raw, list):
+            recs = [v for v in rec_raw if isinstance(v, dict)]
+        else:
+            recs = []
+        dms.append({"id": str(dm.get("id")), "type": _normalize_channel_type(dm.get("type", 1)), "recipients": recs})
+    return rels, dms
 
 
 def _config_path():
@@ -252,12 +592,31 @@ def get_self_info(token):
     token = normalize_token(token)
     if not token:
         return {"id": "", "username": "", "global_name": ""}
+    reg_bot = get_registered_discord_bot(token)
+    if reg_bot is not None:
+        gw = getattr(reg_bot, "gateway", None)
+        u = safe_session_user(gw) if gw is not None else {}
+        if u and u.get("id"):
+            info = {
+                "id": str(u["id"]),
+                "username": str(u.get("username", "")),
+                "global_name": str(u.get("global_name", "") or u.get("username", "")),
+            }
+            self_info_cache[token] = info
+            return info
     if token in self_info_cache:
         return self_info_cache[token]
     try:
-        import requests
         headers = discord_api_headers(token)
-        r = requests.get("https://discord.com/api/v9/users/@me", headers=headers, timeout=5)
+        r = discord_http_request(
+            "GET",
+            "https://discord.com/api/v9/users/@me",
+            token,
+            headers=headers,
+            content_type=None,
+            respect_circuit=True,
+            timeout=5,
+        )
         if r.status_code == 200:
             data = r.json()
             info = {
@@ -273,8 +632,24 @@ def get_self_info(token):
     fallback_id = _decode_token_user_id(token)
     return {"id": fallback_id, "username": "", "global_name": ""}
 
+
 def get_self_id(token):
-    return get_self_info(token).get("id", "")
+    tok = normalize_token(token)
+    if not tok:
+        return ""
+    reg_bot = get_registered_discord_bot(tok)
+    if reg_bot is not None:
+        gw = getattr(reg_bot, "gateway", None)
+        u = safe_session_user(gw) if gw is not None else {}
+        if u and u.get("id"):
+            return str(u["id"])
+    cached = self_info_cache.get(tok)
+    if isinstance(cached, dict) and cached.get("id"):
+        return str(cached["id"])
+    decoded = _decode_token_user_id(tok)
+    if decoded:
+        return decoded
+    return get_self_info(tok).get("id", "")
 
 def is_owner_authorized(user_id, token=None, self_id=None):
     """Strict authorization: only bot owner ('self') and explicitly configured listener IDs."""
@@ -378,11 +753,23 @@ def build_super_properties(user_agent=None, build_num=None):
     return base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
 
 
+def _chrome_major(ua):
+    raw = str(ua or "")
+    idx = raw.find("Chrome/")
+    if idx != -1:
+        part = raw[idx + 7:].split(".", 1)[0]
+        if part.isdigit():
+            return part
+    return "131"
+
+
 def discord_api_headers(token, content_type="application/json", bot=None):
+    bot = bot or get_registered_discord_bot(token)
     bot_hdrs = getattr(getattr(bot, "s", None), "headers", None)
     is_hdr_map = isinstance(bot_hdrs, Mapping)
     ua = (bot_hdrs.get("User-Agent") if is_hdr_map else None) or DISCORD_USER_AGENT
     super_props = (bot_hdrs.get("X-Super-Properties") if is_hdr_map else None) or build_super_properties(ua)
+    major = _chrome_major(ua)
     hdr = {
         "Authorization": normalize_token(token),
         "User-Agent": ua,
@@ -390,6 +777,13 @@ def discord_api_headers(token, content_type="application/json", bot=None):
         "Accept-Language": "en-US,en;q=0.9",
         "Origin": "https://discord.com",
         "Referer": "https://discord.com/channels/@me",
+        "Sec-Ch-Ua": (bot_hdrs.get("Sec-Ch-Ua") if is_hdr_map else None) or f'" Not A;Brand";v="99", "Chromium";v="{major}", "Google Chrome";v="{major}"',
+        "Sec-Ch-Ua-Mobile": (bot_hdrs.get("Sec-Ch-Ua-Mobile") if is_hdr_map else None) or "?0",
+        "Sec-Ch-Ua-Platform": (bot_hdrs.get("Sec-Ch-Ua-Platform") if is_hdr_map else None) or '"Windows"',
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+        "X-Debug-Options": "bugReporterEnabled",
         "X-Discord-Locale": "en-US",
         "X-Super-Properties": super_props,
     }
@@ -400,9 +794,107 @@ def discord_api_headers(token, content_type="application/json", bot=None):
     return hdr
 
 
-def _discord_post_with_retry(url, headers, json_payload, timeout=10):
-    import requests
-    r = requests.post(url, headers=headers, json=json_payload, timeout=timeout)
+def discord_http_request(
+    method,
+    url,
+    token,
+    headers=None,
+    content_type="application/json",
+    bot=None,
+    min_interval=0.0,
+    respect_cooldown=False,
+    max_wait=5.0,
+    respect_circuit=False,
+    cancel_event=None,
+    **kwargs,
+):
+    """Performs a controlled Discord REST request reusing discum session cookies/X-Fingerprint with finite timeouts and cooldown tracking."""
+    tok = normalize_token(token)
+    bot = bot or get_registered_discord_bot(tok)
+
+    if respect_circuit and is_discord_rest_circuit_open(tok):
+        return _make_synthetic_rest_response(401, "Discord REST paused after 401/403 (protecting token).")
+
+    req_kwargs = dict(kwargs)
+    if req_kwargs.get("params") is None:
+        req_kwargs.pop("params", None)
+    if req_kwargs.get("json") is None:
+        req_kwargs.pop("json", None)
+    raw_timeout = req_kwargs.get("timeout", None)
+    if raw_timeout is None:
+        req_kwargs["timeout"] = 10
+    elif isinstance(raw_timeout, (int, float)) and raw_timeout <= 0:
+        req_kwargs["timeout"] = 10
+
+    def _sleep_abortable(secs):
+        if secs <= 0:
+            return False
+        if cancel_event is not None:
+            return bool(cancel_event.wait(secs))
+        time.sleep(secs)
+        return False
+
+    if respect_cooldown and tok:
+        cd = get_discord_rest_cooldown(tok)
+        if cd > 0.0:
+            if cd > max(0.0, float(max_wait)):
+                return _make_synthetic_rest_response(429, "Discord rate-limit cooldown active.", retry_after=cd)
+            if _sleep_abortable(cd):
+                return _make_synthetic_rest_response(499, "Cancelled during Discord cooldown.")
+
+    if tok and float(min_interval or 0.0) > 0.0:
+        key = _token_hash(tok)
+        gap = 0.0
+        with _CLIENT_REGISTRY_LOCK:
+            now_m = time.monotonic()
+            prev = float(_REST_LAST_REQ_TS.get(key) or 0.0)
+            target_t = prev + float(min_interval)
+            if target_t > now_m:
+                gap = target_t - now_m
+                _REST_LAST_REQ_TS[key] = target_t
+            else:
+                _REST_LAST_REQ_TS[key] = now_m
+        if gap > 0.0 and _sleep_abortable(gap):
+            return _make_synthetic_rest_response(499, "Cancelled during REST spacing.")
+    elif tok:
+        with _CLIENT_REGISTRY_LOCK:
+            _REST_LAST_REQ_TS[_token_hash(tok)] = time.monotonic()
+
+    merged = discord_api_headers(tok, content_type=content_type, bot=bot)
+    if isinstance(headers, Mapping):
+        merged.update(dict(headers))
+
+    m_up = str(method or "GET").upper()
+    sess = getattr(bot, "s", None)
+    if sess is not None and callable(getattr(sess, "request", None)):
+        resp = sess.request(m_up, url, headers=merged, **req_kwargs)
+    else:
+        import requests
+        if m_up == "GET":
+            resp = requests.get(url, headers=merged, **req_kwargs)
+        elif m_up == "POST":
+            resp = requests.post(url, headers=merged, **req_kwargs)
+        elif m_up == "PATCH":
+            resp = requests.patch(url, headers=merged, **req_kwargs)
+        elif m_up == "DELETE":
+            resp = requests.delete(url, headers=merged, **req_kwargs)
+        else:
+            resp = requests.request(m_up, url, headers=merged, **req_kwargs)
+
+    parsed_json = None
+    st = int(getattr(resp, "status_code", 0) or 0)
+    if st == 429:
+        try:
+            parsed_json = resp.json()
+        except Exception:
+            parsed_json = None
+    record_discord_rest_response(tok, st, headers=getattr(resp, "headers", None), json_data=parsed_json)
+    return resp
+
+
+def _discord_post_with_retry(url, headers, json_payload, timeout=10, token=""):
+    tok = token or (headers.get("Authorization") if isinstance(headers, Mapping) else "")
+    r = discord_http_request("POST", url, tok, headers=headers, json=json_payload, timeout=timeout)
     if getattr(r, "status_code", None) == 429:
         retry_s = 1.0
         try:
@@ -410,13 +902,13 @@ def _discord_post_with_retry(url, headers, json_payload, timeout=10):
         except Exception:
             retry_s = 1.0
         time.sleep(retry_s)
-        r = requests.post(url, headers=headers, json=json_payload, timeout=timeout)
+        r = discord_http_request("POST", url, tok, headers=headers, json=json_payload, timeout=timeout)
     return r
 
 
-def _discord_patch_with_retry(url, headers, json_payload, timeout=10):
-    import requests
-    r = requests.patch(url, headers=headers, json=json_payload, timeout=timeout)
+def _discord_patch_with_retry(url, headers, json_payload, timeout=10, token=""):
+    tok = token or (headers.get("Authorization") if isinstance(headers, Mapping) else "")
+    r = discord_http_request("PATCH", url, tok, headers=headers, json=json_payload, timeout=timeout)
     if getattr(r, "status_code", None) == 429:
         retry_s = 1.0
         try:
@@ -424,7 +916,7 @@ def _discord_patch_with_retry(url, headers, json_payload, timeout=10):
         except Exception:
             retry_s = 1.0
         time.sleep(retry_s)
-        r = requests.patch(url, headers=headers, json=json_payload, timeout=timeout)
+        r = discord_http_request("PATCH", url, tok, headers=headers, json=json_payload, timeout=timeout)
     return r
 
 
@@ -538,7 +1030,7 @@ def send_text_to_discord(token, channel_id, content="", bot=None, reply_to_messa
 _ORIG_SEND_TEXT = send_text_to_discord
 
 def send_image_to_discord(token, channel_id, file_path, content="", components=None, auto_delete_delay=0):
-    import requests, json, threading, time
+    import json, threading, time
     token = normalize_token(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
     headers = discord_api_headers(token, content_type=None)
@@ -552,10 +1044,10 @@ def send_image_to_discord(token, channel_id, file_path, content="", components=N
                 payload["components"] = components
 
             data = {"payload_json": json.dumps(payload)} if allow_components else {"content": content}
-            r = requests.post(url, headers=headers, files={"file": ("response.png", f, "image/png")}, data=data, timeout=12)
+            r = discord_http_request("POST", url, token, headers=headers, content_type=None, files={"file": ("response.png", f, "image/png")}, data=data, timeout=12)
             if r.status_code not in (200, 201) and allow_components:
                 f.seek(0)
-                r = requests.post(url, headers=headers, files={"file": ("response.png", f, "image/png")}, data={"content": content}, timeout=12)
+                r = discord_http_request("POST", url, token, headers=headers, content_type=None, files={"file": ("response.png", f, "image/png")}, data={"content": content}, timeout=12)
 
             if r.status_code in (200, 201) and auto_delete_delay > 0:
                 try:
@@ -564,7 +1056,7 @@ def send_image_to_discord(token, channel_id, file_path, content="", components=N
                         def delayed_del():
                             time.sleep(auto_delete_delay)
                             try:
-                                requests.delete(f"https://discord.com/api/v9/channels/{channel_id}/messages/{msg_id}", headers=headers, timeout=5)
+                                discord_http_request("DELETE", f"https://discord.com/api/v9/channels/{channel_id}/messages/{msg_id}", token, headers=headers, content_type=None, timeout=5)
                             except Exception: pass
                         threading.Thread(target=delayed_del, daemon=True).start()
                 except Exception: pass
@@ -578,7 +1070,7 @@ def send_file_to_discord(token, channel_id, file_path, content="", filename=None
     Uploads an arbitrary media file (audio/video/etc.) to a Discord channel.
     Returns (success: bool, status_code: int, error_msg: str).
     """
-    import requests, mimetypes
+    import mimetypes
     token = normalize_token(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
     headers = discord_api_headers(token, content_type=None)
@@ -588,7 +1080,7 @@ def send_file_to_discord(token, channel_id, file_path, content="", filename=None
         with open(file_path, "rb") as f:
             files = {"file": (upload_name, f, mime_type)}
             data = {"content": content} if content else {}
-            r = requests.post(url, headers=headers, files=files, data=data, timeout=timeout)
+            r = discord_http_request("POST", url, token, headers=headers, content_type=None, files=files, data=data, timeout=timeout)
             if r.status_code in [200, 201]:
                 return True, r.status_code, ""
             return False, r.status_code, r.text[:240]
@@ -614,8 +1106,10 @@ def send_voice_message_to_discord(token, channel_id, ogg_path, duration_secs, wa
     headers = discord_api_headers(tok)
     try:
         # Step 1: Request upload slot
-        r1 = requests.post(
+        r1 = discord_http_request(
+            "POST",
             f"https://discord.com/api/v9/channels/{channel_id}/attachments",
+            tok,
             headers=headers,
             json={"files": [{"id": "0", "filename": "voice-message.ogg", "file_size": file_size}]},
             timeout=15,
@@ -653,8 +1147,10 @@ def send_voice_message_to_discord(token, channel_id, ogg_path, duration_secs, wa
         }
         if reply_to_message_id:
             payload["message_reference"] = {"message_id": str(reply_to_message_id), "fail_if_not_exists": False}
-        r3 = requests.post(
+        r3 = discord_http_request(
+            "POST",
             f"https://discord.com/api/v9/channels/{channel_id}/messages",
+            tok,
             headers=headers,
             json=payload,
             timeout=20,

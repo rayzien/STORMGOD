@@ -953,12 +953,13 @@ class VoiceManager:
         return None
 
     def _resolve_channel_guild(self, token, channel_id):
-        import requests
-        headers = {
-            "Authorization": normalize_token(token),
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        }
-        r = requests.get(f"https://discord.com/api/v9/channels/{channel_id}", headers=headers, timeout=8)
+        from utils import discord_http_request, extract_channels_from_session, get_registered_discord_bot
+        reg_bot = get_registered_discord_bot(token)
+        if reg_bot is not None:
+            for ch in extract_channels_from_session(getattr(getattr(reg_bot, "gateway", None), "session", None)):
+                if str(ch.get("id")) == str(channel_id):
+                    return str(ch.get("guild_id") or ""), str(ch.get("name") or channel_id)
+        r = discord_http_request("GET", f"https://discord.com/api/v9/channels/{channel_id}", token, content_type=None, timeout=8)
         if r.status_code == 200:
             data = r.json() or {}
             return str(data.get("guild_id") or ""), str(data.get("name") or channel_id)
@@ -1166,13 +1167,12 @@ def _extract_replied_media_url(token, channel_id, raw_msg):
     ref_mid = str(ref_meta.get("message_id") or "")
     if ref_mid and token and channel_id:
         try:
-            import requests
-            r = requests.get(
+            from utils import discord_http_request
+            r = discord_http_request(
+                "GET",
                 f"https://discord.com/api/v9/channels/{channel_id}/messages/{ref_mid}",
-                headers={
-                    "Authorization": normalize_token(token),
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                },
+                token,
+                content_type=None,
                 timeout=6,
             )
             if r.status_code == 200:

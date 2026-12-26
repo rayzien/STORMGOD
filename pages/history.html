@@ -480,22 +480,22 @@
             const sel = document.getElementById('studioChannelPicker');
             const out = document.getElementById('studioVoiceOut');
             try {
-                const gr = await fetch('/api/discord/guilds');
-                const guilds = await gr.json();
-                if (!Array.isArray(guilds) || !guilds.length) { out.textContent = '[!] No Discord servers returned.'; return; }
-                const opts = ['<option value="">-- Select Channel (Text / Voice) --</option>'];
-                for (const g of guilds.slice(0, 8)) {
-                    const cr = await fetch(`/api/discord/channels?guild_id=${encodeURIComponent(g.id)}`);
-                    const chans = await cr.json();
-                    if (Array.isArray(chans)) {
-                        chans.filter(c => c.type === 0 || c.type === 2).slice(0, 20).forEach(c => {
-                            const kind = c.type === 2 ? 'VC' : '#';
-                            opts.push(`<option value="${esc(c.id)}" data-type="${c.type}" style="background:#000;">${esc(g.name)} | ${kind} ${esc(c.name)}</option>`);
-                        });
-                    }
+                const r = await fetch('/api/discord/all_channels');
+                const data = await r.json();
+                const chans = Array.isArray(data && data.channels) ? data.channels : [];
+                if (!chans.length) {
+                    out.textContent = '[!] Waiting for Discord Gateway READY cache. Keep your token node ONLINE to load channels safely with 0 REST requests.';
+                    return;
                 }
+                const opts = ['<option value="">-- Select Channel (Text / Voice) --</option>'];
+                chans.filter(c => Number(c.type) === 0 || Number(c.type) === 2).slice(0, 120).forEach(c => {
+                    const kind = Number(c.type) === 2 ? 'VC' : '#';
+                    const gname = c.guild_name || c.guild_id || 'Server';
+                    opts.push(`<option value="${esc(c.id)}" data-type="${esc(c.type)}" style="background:#000;">${esc(gname)} | ${kind} ${esc(c.name)}</option>`);
+                });
                 sel.innerHTML = opts.join('');
                 sel.style.display = 'block';
+                out.textContent = `[+] Loaded ${chans.length} cached channels safely from ${esc(data.source || 'gateway')} (0 REST requests).`;
             } catch (e) { out.textContent = `[x] Channel load failed: ${e}`; }
         }
 

@@ -4,13 +4,12 @@ Deletes self messages gracefully across one or all target channels with 429 Retr
 backoff on both GET and DELETE, plus immediate 401/403 abort protection.
 """
 import time
-import requests
 
-from utils import discord_api_headers, get_self_id, normalize_token, safe_session_user
+from utils import discord_api_headers, discord_http_request, get_self_id, normalize_token, safe_session_user
 
 
-def _request_with_retry(method_fn, url, headers, timeout=10):
-    r = method_fn(url, headers=headers, timeout=timeout)
+def _request_with_retry(method_name, url, token, headers, timeout=10):
+    r = discord_http_request(method_name, url, token, headers=headers, content_type=None, timeout=timeout)
     if getattr(r, "status_code", None) == 429:
         retry_s = 1.0
         try:
@@ -18,7 +17,7 @@ def _request_with_retry(method_fn, url, headers, timeout=10):
         except Exception:
             retry_s = 1.0
         time.sleep(retry_s)
-        r = method_fn(url, headers=headers, timeout=timeout)
+        r = discord_http_request(method_name, url, token, headers=headers, content_type=None, timeout=timeout)
     return r
 
 
@@ -59,19 +58,20 @@ def handle_purge(bot, token, channel_id, author_id, args, state):
 
     deleted = 0
     aborted_status = 0
+    deadline = time.monotonic() + 90.0
 
     try:
         for ch_id in channels_to_purge:
-            if aborted_status or deleted >= target_count:
+            if aborted_status or deleted >= target_count or time.monotonic() >= deadline:
                 break
             before_id = None
             pages_scanned = 0
-            while pages_scanned < 10 and deleted < target_count:
+            while pages_scanned < 10 and deleted < target_count and time.monotonic() < deadline:
                 pages_scanned += 1
                 url = f"https://discord.com/api/v9/channels/{ch_id}/messages?limit=100"
                 if before_id:
                     url += f"&before={before_id}"
-                r = _request_with_retry(requests.get, url, headers, timeout=10)
+                r = _request_with_retry("GET", url, tok, headers, timeout=10)
                 if r.status_code in (401, 403, 429):
                     aborted_status = r.status_code
                     break
@@ -84,13 +84,13 @@ def handle_purge(bot, token, channel_id, author_id, args, state):
                 before_id = msgs[-1].get("id")
                 self_msgs = [m for m in msgs if str((m.get("author") or {}).get("id") or "") == target_uid]
                 for m in self_msgs:
-                    if deleted >= target_count:
+                    if deleted >= target_count or time.monotonic() >= deadline:
                         break
                     mid = m.get("id")
                     if not mid:
                         continue
                     del_url = f"https://discord.com/api/v9/channels/{ch_id}/messages/{mid}"
-                    dr = _request_with_retry(requests.delete, del_url, headers, timeout=10)
+                    dr = _request_with_retry("DELETE", del_url, tok, headers, timeout=10)
                     if dr.status_code in (200, 204):
                         deleted += 1
                         time.sleep(0.35)

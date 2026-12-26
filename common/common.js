@@ -113,8 +113,42 @@ function closeToast() {
 let _sseSource = null;
 let _sseRetryTimer = null;
 let _pollTimer = null;
+let _pollActive = false;
+let _pollInFlight = false;
 let _lastPolledConfigJson = null;
 let _liveToastShown = false;
+let _wsReconnectFailures = 0;
+let _wsRetryTimer = null;
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+    const opts = Object.assign({}, options || {});
+    if (typeof AbortController === 'undefined' || !timeoutMs || timeoutMs <= 0) {
+        return fetch(url, opts);
+    }
+    const ctrl = new AbortController();
+    const extSignal = opts.signal;
+    let onExtAbort = null;
+    if (extSignal) {
+        if (extSignal.aborted) {
+            ctrl.abort();
+        } else if (typeof extSignal.addEventListener === 'function') {
+            onExtAbort = () => {
+                try { ctrl.abort(); } catch (_) {}
+            };
+            extSignal.addEventListener('abort', onExtAbort, { once: true });
+        }
+    }
+    opts.signal = ctrl.signal;
+    const timer = setTimeout(() => {
+        try { ctrl.abort(); } catch (_) {}
+    }, timeoutMs);
+    return fetch(url, opts).finally(() => {
+        clearTimeout(timer);
+        if (extSignal && onExtAbort && typeof extSignal.removeEventListener === 'function') {
+            extSignal.removeEventListener('abort', onExtAbort);
+        }
+    });
+}
 
 function _setNetStatus(active, label = 'System Active') {
     const badge = document.getElementById('net-badge');
@@ -235,13 +269,13 @@ function refreshNavAccountWidget() {
 
         if (!s.gw && !prof && (s.token || s.configured) && !_navProfileInFlight[tokKey] && (!(_navProfileFailTs[tokKey]) || (now - _navProfileFailTs[tokKey]) > 60000)) {
             _navProfileInFlight[tokKey] = true;
-            const meUrl = s.token ? `/api/discord/me?token=${encodeURIComponent(s.token)}` : `/api/discord/me?slot=${encodeURIComponent(s.slot)}`;
-            fetch(meUrl)
+            const meUrl = (s.token ? `/api/discord/me?token=${encodeURIComponent(s.token)}` : `/api/discord/me?slot=${encodeURIComponent(s.slot)}`) + '&cache_only=1';
+            fetchWithTimeout(meUrl, {}, 8000)
                 .then(r => r.ok ? r.json() : null)
                 .then(d => {
                     if (d && d.id) {
                         _writeNavProfileCache(tokKey, d);
-                    } else {
+                    } else if (d && !d.pending) {
                         _navProfileFailTs[tokKey] = Date.now();
                     }
                 })
@@ -401,33 +435,54 @@ function _handleLiveFrame(frame) {
     }
 }
 
+function _stopPollingFallback() {
+    _pollActive = false;
+    if (_pollTimer) {
+        clearTimeout(_pollTimer);
+        clearInterval(_pollTimer);
+        _pollTimer = null;
+    }
+}
+
 function _startPollingFallback() {
-    if (_pollTimer) return;
+    if (_pollActive) return;
+    _pollActive = true;
     const pollOnce = async () => {
+        if (!_pollActive) return;
+        if (_pollInFlight) {
+            _pollTimer = setTimeout(pollOnce, 3500);
+            return;
+        }
+        _pollInFlight = true;
         try {
-            const res = await fetch('/api/state', { cache: 'no-store' });
-            if (!res.ok) return;
-            const snap = await res.json();
-            _setNetStatus(true, 'System Active');
-            if (snap.config) {
-                const cfgJson = JSON.stringify(snap.config);
-                if (cfgJson !== _lastPolledConfigJson) {
-                    _lastPolledConfigJson = cfgJson;
-                    _handleLiveFrame({ type: 'config', data: snap.config });
+            const res = await fetchWithTimeout('/api/state', { cache: 'no-store' }, 8000);
+            if (res.ok) {
+                const snap = await res.json();
+                _setNetStatus(true, 'System Active');
+                if (snap.config) {
+                    const cfgJson = JSON.stringify(snap.config);
+                    if (cfgJson !== _lastPolledConfigJson) {
+                        _lastPolledConfigJson = cfgJson;
+                        _handleLiveFrame({ type: 'config', data: snap.config });
+                    }
                 }
+                if (snap.accounts) _handleLiveFrame({ type: 'accounts_status', data: snap.accounts });
+                if (snap.media) _handleLiveFrame({ type: 'media_stats', data: snap.media });
+                if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
+                if (snap.sent_replies) _handleLiveFrame({ type: 'sent_replies', data: snap.sent_replies });
+                if (snap.activity) _handleLiveFrame({ type: 'activity', data: snap.activity });
+                if (snap.awake) _handleLiveFrame({ type: 'awake_status', data: snap.awake });
             }
-            if (snap.accounts) _handleLiveFrame({ type: 'accounts_status', data: snap.accounts });
-            if (snap.media) _handleLiveFrame({ type: 'media_stats', data: snap.media });
-            if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
-            if (snap.sent_replies) _handleLiveFrame({ type: 'sent_replies', data: snap.sent_replies });
-            if (snap.activity) _handleLiveFrame({ type: 'activity', data: snap.activity });
-            if (snap.awake) _handleLiveFrame({ type: 'awake_status', data: snap.awake });
         } catch (_) {
             _setNetStatus(false, 'Reconnecting...');
+        } finally {
+            _pollInFlight = false;
+            if (_pollActive) {
+                _pollTimer = setTimeout(pollOnce, 3500);
+            }
         }
     };
     pollOnce();
-    _pollTimer = setInterval(pollOnce, 3500);
 }
 
 function _connectSSEFallback() {
@@ -451,10 +506,7 @@ function _connectSSEFallback() {
             clearTimeout(_sseRetryTimer);
             _sseRetryTimer = null;
         }
-        if (_pollTimer) {
-            clearInterval(_pollTimer);
-            _pollTimer = null;
-        }
+        _stopPollingFallback();
         _setNetStatus(true, 'System Active');
         if (!_liveToastShown) {
             _liveToastShown = true;
@@ -494,7 +546,7 @@ async function connectWebSocket() {
 
     let wsPort = 0;
     try {
-        const res = await fetch('/api/state', { cache: 'no-store' });
+        const res = await fetchWithTimeout('/api/state', { cache: 'no-store' }, 8000);
         if (res.ok) {
             const snap = await res.json();
             wsPort = Number(snap.ws_port || 0);
@@ -519,6 +571,10 @@ async function connectWebSocket() {
         return;
     }
 
+    if (_wsRetryTimer) {
+        clearTimeout(_wsRetryTimer);
+        _wsRetryTimer = null;
+    }
     let opened = false;
     let fellBack = false;
     const triggerFallback = () => {
@@ -535,14 +591,16 @@ async function connectWebSocket() {
 
     socket.onopen = () => {
         opened = true;
+        _wsReconnectFailures = 0;
+        if (_wsRetryTimer) {
+            clearTimeout(_wsRetryTimer);
+            _wsRetryTimer = null;
+        }
         if (_sseSource) {
             try { _sseSource.close(); } catch (_) {}
             _sseSource = null;
         }
-        if (_pollTimer) {
-            clearInterval(_pollTimer);
-            _pollTimer = null;
-        }
+        _stopPollingFallback();
         _setNetStatus(true, 'System Active');
         if (!_liveToastShown) {
             _liveToastShown = true;
@@ -555,8 +613,15 @@ async function connectWebSocket() {
             triggerFallback();
             return;
         }
+        _wsReconnectFailures += 1;
         _setNetStatus(false, 'System Offline');
-        setTimeout(connectWebSocket, 4000);
+        if (_wsRetryTimer) clearTimeout(_wsRetryTimer);
+        const expDelay = Math.min(30000, 3000 * Math.pow(2, Math.min(4, _wsReconnectFailures - 1)));
+        const jittered = Math.round(expDelay * (0.8 + Math.random() * 0.4));
+        _wsRetryTimer = setTimeout(() => {
+            _wsRetryTimer = null;
+            connectWebSocket();
+        }, jittered);
     };
 
     socket.onerror = () => {
@@ -749,6 +814,9 @@ function updateConnectedAccountsUI(status) {
     if (status && typeof status === 'object') {
         _latestAccountsState = status;
         refreshNavAccountWidget();
+        if (Number(status.connected || 0) > 0 && !_homeGuildsLoaded && document.getElementById('home-suser-scope-mode')) {
+            loadHomeSearchGuilds(false, true);
+        }
     }
     const countEl = document.getElementById('accounts-connected-count');
     const dotEl = document.getElementById('accounts-connected-dot');
@@ -1145,8 +1213,13 @@ let _homeSuserDebounce = null;
 let _homeSuserPoll = null;
 let _homeSuserAbort = null;
 let _homeGuildsLoaded = false;
+let _homeGuildsInFlight = false;
 const _userProfileReqSeq = {};
 const _userProfileAbort = {};
+const _profileFetchAbort = {};
+let _userProfilesBatchAbort = null;
+const _serversLoadInFlight = {};
+const _channelsLoadInFlight = {};
 
 function copyTextValue(val, btn) {
     const text = String(val || '');
@@ -1161,22 +1234,32 @@ function copyTextValue(val, btn) {
     showToast('COPIED', text);
 }
 
-async function loadHomeSearchGuilds(forceRefresh = false) {
+async function loadHomeSearchGuilds(forceRefresh = false, cacheOnly = false) {
     const selectEl = document.getElementById('home-suser-scope-mode');
     const countEl = document.getElementById('home-suser-server-count');
     if (!selectEl) return;
     if (_homeGuildsLoaded && !forceRefresh) return;
+    if (_homeGuildsInFlight) return;
+    _homeGuildsInFlight = true;
 
     const prevVal = selectEl.value || 'all';
-    if (countEl) countEl.textContent = 'SYNCING SERVERS...';
+    if (countEl) countEl.textContent = cacheOnly ? 'GATEWAY SYNC...' : 'SYNCING SERVERS...';
     try {
-        const r = await fetch('/api/discord/guilds');
-        const guilds = await r.json();
-        if (!Array.isArray(guilds)) {
+        const params = [];
+        if (forceRefresh) params.push('refresh=1');
+        if (cacheOnly && !forceRefresh) params.push('cache_only=1');
+        const url = '/api/discord/guilds' + (params.length ? `?${params.join('&')}` : '');
+        const r = await fetchWithTimeout(url, {}, 10000);
+        if (!r.ok) {
             if (countEl) countEl.textContent = 'ALL SERVERS & DMs';
             return;
         }
-        _homeGuildsLoaded = true;
+        const guilds = await r.json();
+        if (!Array.isArray(guilds)) {
+            if (countEl) countEl.textContent = (guilds && guilds.safe_mode) ? 'SAFE MODE (WAIT READY)' : 'ALL SERVERS & DMs';
+            return;
+        }
+        if (guilds.length > 0) _homeGuildsLoaded = true;
         const sorted = [...guilds].sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
         let optionsHtml = `<option value="all" style="background:#000;">All Servers &amp; Contacts (${sorted.length})</option>`;
         for (const g of sorted) {
@@ -1193,6 +1276,8 @@ async function loadHomeSearchGuilds(forceRefresh = false) {
         if (countEl) countEl.textContent = `${sorted.length} SERVER(S) + DMs`;
     } catch (_) {
         if (countEl) countEl.textContent = 'ALL SERVERS & DMs';
+    } finally {
+        _homeGuildsInFlight = false;
     }
 }
 
@@ -1730,7 +1815,7 @@ function handleEngineState(state, imageUrl) {
             try {
                 new Notification('PROJECT STORMGOD', {
                     body: `Catch attempt complete!`,
-                    icon: imgEl.src || '/logo.png'
+                    icon: imgEl.src || '/assets/app_icon.png'
                 });
             } catch(e) { console.error(e); }
         }
@@ -1851,6 +1936,10 @@ function renderConfigToInputs() {
 
     loadUserProfiles();
     
+    const safeRestActive = localConfig.safe_rest_mode !== 'false';
+    const safeRestSwitch = document.getElementById('safeRestSwitch');
+    if (safeRestSwitch) safeRestSwitch.className = 'toggle-switch' + (safeRestActive ? ' active' : '');
+
     notificationsEnabled = localConfig.notifications_enabled === 'true';
     const notifySwitch = document.getElementById('notifySwitch');
     if (notifySwitch) notifySwitch.className = 'toggle-switch' + (notificationsEnabled ? ' active' : '');
@@ -1992,7 +2081,7 @@ function handleNewCaptureLog(log) {
         if (r === 'rare' || r === 'legendary' || r === 'shiny') {
             new Notification('PROJECT STORMGOD', {
                 body: `Successfully caught ${log.name} (${log.rarity})`,
-                icon: log.image_url || '/logo.png'
+                icon: log.image_url || '/assets/app_icon.png'
             });
         }
     }
@@ -2043,7 +2132,7 @@ function renderCatchesGallery() {
         card.innerHTML = `
             <div class="date-badge">${c.time.split(' ')[0]}</div>
             <div class="rarity-badge" style="color: ${rarityColor}; border: 1px solid ${rarityColor};">${c.rarity || 'COM'}</div>
-            <div class="card-img-wrap"><img src="${pokeImg}" alt="${c.name}" onerror="this.src='${c.image_url || '/logo.png'}'"></div>
+            <div class="card-img-wrap"><img src="${pokeImg}" alt="${c.name}" onerror="this.src='${c.image_url || '/assets/app_icon.png'}'"></div>
             <h3>${c.name}</h3>
             <p>Level ${c.details || '?'}</p>
         `;
@@ -2301,6 +2390,17 @@ function syncSettingsSwitches() {
 }
 
 
+function toggleSafeRestMode() {
+    const currentlyActive = localConfig.safe_rest_mode !== 'false';
+    const nextVal = currentlyActive ? 'false' : 'true';
+    localConfig.safe_rest_mode = nextVal;
+    const switchEl = document.getElementById('safeRestSwitch');
+    if (switchEl) switchEl.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    pushConfig({ safe_rest_mode: nextVal });
+    showToast('SAFE SYNC', nextVal === 'true' ? 'Gateway-only server sync ON (anti-logout).' : 'Manual REST fallback unlocked.');
+}
+
 let selfListenEnabled = false;
 
 function toggleRestrictSelf() {
@@ -2348,25 +2448,39 @@ async function loadUserProfiles() {
         return;
     }
     
+    if (_userProfilesBatchAbort) {
+        try { _userProfilesBatchAbort.abort(); } catch (_) {}
+    }
+    const batchCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    _userProfilesBatchAbort = batchCtrl;
+
     container.innerHTML = '<div style="font-size:12px; color:var(--c1);">Loading...</div>';
-    
+
     let html = '';
-    for (let uid of ids) {
+    for (let i = 0; i < ids.length; i++) {
+        const uid = ids[i];
+        if (batchCtrl && batchCtrl.signal.aborted) return;
         try {
-            const r = await fetch(`/api/discord/user?id=${uid}`);
+            const reqOpts = batchCtrl ? { signal: batchCtrl.signal } : {};
+            const r = await fetchWithTimeout(`/api/discord/user?id=${encodeURIComponent(uid)}`, reqOpts, 8000);
             if (r.ok) {
                 const data = await r.json();
                 if (data.id) {
-                    const avatarUrl = data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png` : '/logo.png';
-                    html += `<div style="display:flex; align-items:center; gap:5px; background:rgba(255,255,255,0.1); padding:5px 10px; border-radius:4px;"><img src="${avatarUrl}" style="width:24px; height:24px; border-radius:50%;"> <span style="font-size:12px;">${data.username}</span></div>`;
+                    const avatarUrl = data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png` : '/assets/app_icon.png';
+                    html += `<div style="display:flex; align-items:center; gap:5px; background:rgba(255,255,255,0.1); padding:5px 10px; border-radius:4px;"><img src="${_escapeHtml(avatarUrl)}" style="width:24px; height:24px; border-radius:50%;"> <span style="font-size:12px;">${_escapeHtml(data.username)}</span></div>`;
                 } else {
-                    html += `<div style="display:flex; align-items:center; gap:5px; background:rgba(255,255,255,0.1); padding:5px 10px; border-radius:4px;"><span style="font-size:12px; color:#ff3333;">Invalid ID: ${uid}</span></div>`;
+                    html += `<div style="display:flex; align-items:center; gap:5px; background:rgba(255,255,255,0.1); padding:5px 10px; border-radius:4px;"><span style="font-size:12px; color:#ff3333;">Invalid ID: ${_escapeHtml(uid)}</span></div>`;
                 }
             }
+            if (i + 1 < ids.length) {
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
         } catch (e) {
-            html += `<div style="font-size:12px;">Error: ${uid}</div>`;
+            if (e && e.name === 'AbortError') return;
+            html += `<div style="font-size:12px;">Error: ${_escapeHtml(uid)}</div>`;
         }
     }
+    if (batchCtrl && batchCtrl.signal.aborted) return;
     container.innerHTML = html;
     syncAccessModeUI();
 }
@@ -2380,7 +2494,7 @@ let activeTargetContainer = '';
 let activeTargetToken = '';
 let activeTargetSlot = null;
 
-async function loadDiscordServers(inputId, containerId, token = '', slotIdx = null) {
+async function loadDiscordServers(inputId, containerId, token = '', slotIdx = null, forceRest = false) {
     activeTargetInput = inputId;
     activeTargetContainer = containerId;
     activeTargetToken = token;
@@ -2388,29 +2502,38 @@ async function loadDiscordServers(inputId, containerId, token = '', slotIdx = nu
     
     const container = document.getElementById(containerId);
     if (!container) return;
+    if (_serversLoadInFlight[containerId]) return;
+    _serversLoadInFlight[containerId] = true;
     
     container.style.display = 'flex';
-    container.innerHTML = '<div style="font-size:12px; color:var(--c1);">Fetching servers from Discord...</div>';
+    container.innerHTML = `<div style="font-size:12px; color:var(--c1);">${forceRest ? 'Fetching servers via session REST...' : 'Loading servers safely from Gateway cache...'}</div>`;
     
     try {
-        let url = '/api/discord/guilds';
-        if (token) url += '?token=' + encodeURIComponent(token);
-        else if (slotIdx) url += '?slot=' + encodeURIComponent(slotIdx);
+        const params = [];
+        if (token) params.push('token=' + encodeURIComponent(token));
+        else if (slotIdx) params.push('slot=' + encodeURIComponent(slotIdx));
+        if (forceRest) params.push('refresh=1&force_rest=1');
+        const url = '/api/discord/guilds' + (params.length ? '?' + params.join('&') : '');
         
-        const r = await fetch(url);
+        const r = await fetchWithTimeout(url, {}, 12000);
         if (r.ok) {
             const data = await r.json();
             if (Array.isArray(data)) {
                 loadedGuilds = data;
                 renderServersUI();
             } else {
-                container.innerHTML = `<div style="font-size:12px; color:#ff3333;">Failed to load servers: ${_escapeHtml(data.error || 'Check Token.')}</div>`;
+                const safeRetryBtn = (data && data.safe_mode)
+                    ? `<button type="button" class="btn btn-ghost-dark" style="margin-top:8px; padding:4px 10px; font-size:11px; border-color:var(--c2); color:var(--c2);" onclick="loadDiscordServers('${_escapeHtml(inputId)}', '${_escapeHtml(containerId)}', '${_escapeHtml(token)}', ${slotIdx === null ? 'null' : Number(slotIdx)}, true)">Force REST Once</button>`
+                    : '';
+                container.innerHTML = `<div style="font-size:12px; color:#ff3333;">${_escapeHtml(data.error || 'Failed to load servers. Check Token.')}${safeRetryBtn}</div>`;
             }
         } else {
             container.innerHTML = `<div style="font-size:12px; color:#ff3333;">Failed to load servers (HTTP ${r.status}).</div>`;
         }
     } catch (e) {
-        container.innerHTML = '<div style="font-size:12px; color:#ff3333;">Error fetching servers.</div>';
+        container.innerHTML = `<div style="font-size:12px; color:#ff3333;">${e && e.name === 'AbortError' ? 'Timed out waiting for server list.' : 'Error fetching servers.'}</div>`;
+    } finally {
+        _serversLoadInFlight[containerId] = false;
     }
 }
 
@@ -2433,7 +2556,7 @@ function renderServersUI() {
 
     let html = '';
     loadedGuilds.forEach(g => {
-        const iconUrl = g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png` : '/logo.png';
+        const iconUrl = g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png` : '/assets/app_icon.png';
         const isChecked = checkedGuilds.includes(g.id) ? 'checked' : '';
         
         html += `
@@ -2469,16 +2592,19 @@ async function loadGuildChannels(guildId) {
     }
     
     cContainer.style.display = 'flex';
-    if (cContainer.innerHTML !== '') return; // Already loaded
+    if (cContainer.innerHTML !== '' && !cContainer.dataset.retryable) return; // Already loaded
+    if (_channelsLoadInFlight[guildId]) return;
+    _channelsLoadInFlight[guildId] = true;
+    delete cContainer.dataset.retryable;
     
     cContainer.innerHTML = '<span style="font-size:12px; color:var(--c1);">Loading...</span>';
     
     try {
-        let url = `/api/discord/channels?guild_id=${guildId}`;
+        let url = `/api/discord/channels?guild_id=${encodeURIComponent(guildId)}`;
         if (activeTargetToken) url += '&token=' + encodeURIComponent(activeTargetToken);
         else if (activeTargetSlot) url += '&slot=' + encodeURIComponent(activeTargetSlot);
         
-        const r = await fetch(url);
+        const r = await fetchWithTimeout(url, {}, 10000);
         if (r.ok) {
             const data = await r.json();
             if (Array.isArray(data)) {
@@ -2488,19 +2614,24 @@ async function loadGuildChannels(guildId) {
                     html += `
                         <div style="display:flex; align-items:center; gap:5px;">
                             <input type="checkbox" id="chan_${c.id}" ${isChecked} onchange="toggleChannel('${c.id}')">
-                            <label for="chan_${c.id}" style="font-size:12px; cursor:pointer;">#${c.name}</label>
+                            <label for="chan_${c.id}" style="font-size:12px; cursor:pointer;">#${_escapeHtml(c.name)}</label>
                         </div>
                     `;
                 });
                 cContainer.innerHTML = html || '<span style="font-size:12px; color:rgba(255,255,255,0.4);">No text channels found.</span>';
             } else {
+                cContainer.dataset.retryable = '1';
                 cContainer.innerHTML = `<span style="font-size:12px; color:#ff3333;">${_escapeHtml(data.error || 'Failed to load channels.')}</span>`;
             }
         } else {
+            cContainer.dataset.retryable = '1';
             cContainer.innerHTML = `<span style="font-size:12px; color:#ff3333;">Failed to load channels (HTTP ${r.status}).</span>`;
         }
     } catch (e) {
-        cContainer.innerHTML = '<span style="font-size:12px; color:#ff3333;">Failed</span>';
+        cContainer.dataset.retryable = '1';
+        cContainer.innerHTML = '<span style="font-size:12px; color:#ff3333;">Timed out / Failed</span>';
+    } finally {
+        _channelsLoadInFlight[guildId] = false;
     }
 }
 
@@ -2730,12 +2861,17 @@ async function fetchAndInjectProfileData(token, containerId, slotIdx = null) {
     }
 
     container.innerHTML = '<div style="font-size:12px; color:rgba(255,255,255,0.5); font-family:\'Space Grotesk\', sans-serif;">Fetching Discord Profile...</div>';
+    if (_profileFetchAbort[containerId]) {
+        try { _profileFetchAbort[containerId].abort(); } catch (_) {}
+    }
+    const pfCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    _profileFetchAbort[containerId] = pfCtrl;
 
     try {
         const meUrl = (token && token !== 'YOUR_TOKEN_HERE')
             ? `/api/discord/me?token=${encodeURIComponent(token)}`
             : `/api/discord/me?slot=${encodeURIComponent(slotIdx)}`;
-        const r = await fetch(meUrl);
+        const r = await fetchWithTimeout(meUrl, pfCtrl ? { signal: pfCtrl.signal } : {}, 10000);
         let data = {};
         try {
             data = await r.json();
@@ -2820,7 +2956,8 @@ async function fetchAndInjectProfileData(token, containerId, slotIdx = null) {
         if (_profileReqSeq[containerId] !== seq) return;
         const liveContainer = document.getElementById(containerId);
         if (liveContainer) {
-            liveContainer.innerHTML = `<div style="font-size:12px; color:#ff3333; font-family:'Space Grotesk', sans-serif;">Error loading profile: ${_escapeHtml(e.message || e)}</div>`;
+            const msg = (e && e.name === 'AbortError') ? 'Profile request timed out.' : _escapeHtml(e.message || e);
+            liveContainer.innerHTML = `<div style="font-size:12px; color:#ff3333; font-family:'Space Grotesk', sans-serif;">Error loading profile: ${msg}</div>`;
         }
     }
 }
@@ -3220,7 +3357,7 @@ window.addEventListener('load', () => {
     } catch (e) {}
 
     connectWebSocket();
-    loadHomeSearchGuilds();
+    if (document.getElementById('home-suser-scope-mode')) loadHomeSearchGuilds(false, true);
     setTimeout(refreshNavAccountWidget, 250);
 
     // Attach dynamic form listeners if present

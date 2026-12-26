@@ -18,7 +18,7 @@ import requests
 
 import awake_engine
 from cogs._shared import DEFAULT_UA, ascii_clean, clamp_text, confine_path, safe_public_get, utc_now_str
-from utils import BASE_DIR, discord_api_headers, get_self_id, read_config, safe_session_user, send_text_to_discord, write_config
+from utils import BASE_DIR, discord_api_headers, discord_http_request, extract_guilds_from_session, get_registered_discord_bot, get_self_id, read_config, safe_session_user, send_text_to_discord, write_config
 
 COG = {
     "name": "c-chat-utils",
@@ -42,10 +42,20 @@ def _discord_req(method: str, token: str, path: str, params=None, body=None, bot
     if not token or token == "YOUR_TOKEN_HERE":
         return 401, {"message": "No Discord token configured"}
     try:
-        hdrs = discord_api_headers(token, bot=bot)
         url = f"https://discord.com/api/v10{path}"
-        r = requests.request(method.upper(), url, headers=hdrs, params=params, json=body, timeout=10)
-        if r.status_code == 204 or not r.text.strip():
+        r = discord_http_request(
+            method.upper(),
+            url,
+            token,
+            content_type=("application/json" if body is not None else None),
+            bot=bot,
+            params=params,
+            json=body,
+            respect_cooldown=True,
+            max_wait=4.0,
+            timeout=10,
+        )
+        if r.status_code == 204 or not (getattr(r, "text", "") or "").strip():
             return r.status_code, {}
         data = r.json() if "json" in (r.headers.get("Content-Type") or "").lower() else {}
         return r.status_code, data
@@ -168,11 +178,21 @@ def handle_typing(ctx):
             _TYPING_THREADS[key] = stop_ev
 
         def _typing_loop():
-            while not stop_ev.is_set():
+            deadline = time.monotonic() + 1800.0
+            err_streak = 0
+            while not stop_ev.is_set() and time.monotonic() < deadline:
                 code, _ = _discord_req("POST", ctx.token, f"/channels/{cid}/typing", bot=ctx.bot)
                 if code in (401, 403, 404):
                     break
-                stop_ev.wait(8.5)
+                if code in (0, 429) or code >= 500:
+                    err_streak += 1
+                    if err_streak >= 3:
+                        break
+                    wait_s = 12.0 if code == 429 else 10.0
+                else:
+                    err_streak = 0
+                    wait_s = 8.5
+                stop_ev.wait(wait_s)
             with _LOCK:
                 if _TYPING_THREADS.get(key) is stop_ev:
                     _TYPING_THREADS.pop(key, None)
@@ -197,18 +217,23 @@ def handle_exportchat(ctx):
 
     collected = []
     before_id = None
-    while len(collected) < count:
+    deadline = time.monotonic() + 25.0
+    while len(collected) < count and time.monotonic() < deadline:
         batch = min(100, count - len(collected))
         params = {"limit": str(batch)}
         if before_id:
             params["before"] = before_id
         code, data = _discord_req("GET", ctx.token, f"/channels/{cid}/messages", params=params, bot=ctx.bot)
+        if code in (401, 403, 429):
+            break
         if code != 200 or not isinstance(data, list) or not data:
             break
         collected.extend(data)
         before_id = str(data[-1].get("id") or "")
         if len(data) < batch or not before_id:
             break
+        if len(collected) < count and time.monotonic() + 0.4 < deadline:
+            time.sleep(0.4)
 
     if not collected:
         return [f"No messages exported from #{cid}."], "CHAT EXPORTER", f"Could not export messages from `<#{cid}>`."
@@ -353,20 +378,40 @@ def handle_transcribe(ctx):
 
 
 def handle_srvbackup(ctx):
-    code, guilds = _discord_req("GET", ctx.token, "/users/@me/guilds", bot=ctx.bot)
+    reg_bot = getattr(ctx, "bot", None) or get_registered_discord_bot(ctx.token)
+    gw_guilds = extract_guilds_from_session(getattr(getattr(reg_bot, "gateway", None), "session", None)) if reg_bot is not None else []
+    if gw_guilds:
+        code, guilds = 200, gw_guilds
+    else:
+        code, guilds = _discord_req("GET", ctx.token, "/users/@me/guilds", bot=getattr(ctx, "bot", None))
     if code != 200 or not isinstance(guilds, list):
         return [f"Failed to list guilds (HTTP {code})."], "SERVER BACKUP", f"Failed to fetch guild list (HTTP {code})."
 
     backup = []
+    deadline = time.monotonic() + 25.0
+    rest_probes = 0
+    rest_aborted = False
+    err_streak = 0
     for g in guilds:
         gid = str(g.get("id") or "")
         name = ascii_clean(g.get("name") or gid)
         vanity = g.get("vanity_url_code")
         inv_url = f"https://discord.gg/{vanity}" if vanity else ""
-        if not inv_url and gid:
-            ic, invs = _discord_req("GET", ctx.token, f"/guilds/{gid}/invites", bot=ctx.bot)
-            if ic == 200 and isinstance(invs, list) and invs:
-                inv_url = f"https://discord.gg/{invs[0].get('code')}"
+        if not inv_url and gid and not rest_aborted and rest_probes < 15 and time.monotonic() < deadline:
+            if rest_probes > 0:
+                time.sleep(0.55)
+            ic, invs = _discord_req("GET", ctx.token, f"/guilds/{gid}/invites", bot=getattr(ctx, "bot", None))
+            rest_probes += 1
+            if ic in (401, 403, 429):
+                rest_aborted = True
+            elif ic == 0 or ic >= 500:
+                err_streak += 1
+                if err_streak >= 3:
+                    rest_aborted = True
+            else:
+                err_streak = 0
+                if ic == 200 and isinstance(invs, list) and invs:
+                    inv_url = f"https://discord.gg/{invs[0].get('code')}"
         backup.append({"id": gid, "name": name, "invite": inv_url})
 
     os.makedirs(EXPORTS_DIR, exist_ok=True)

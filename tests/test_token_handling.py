@@ -2796,6 +2796,7 @@ def test_utils_unified_headers_retry_and_discum_client_sync(tmp_path, monkeypatc
 
 def test_commands_fixes_search_suser_trigger_say_emoji_sticker_purge_ascii(tmp_path, monkeypatch):
     import base64
+    import sys
     import cog_manager
     import commands
     import requests as _req
@@ -2849,9 +2850,11 @@ def test_commands_fixes_search_suser_trigger_say_emoji_sticker_purge_ascii(tmp_p
 
     # 2. .suser <name> (1 arg) defaults to "all" scope instead of returning USAGE error
     bg_threads = []
-    monkeypatch.setattr(suser_cog, "_fetch_guilds", lambda t: ([{"id": "1", "name": "TestSrv"}], 200, ""))
-    monkeypatch.setattr(suser_cog, "scan_guilds_gently", lambda t, g, q, **kw: ([("1", "TestSrv", [{"user": {"id": "77", "username": "rayzien", "global_name": "Rayzien"}, "nick": ""}])], 1, 0, ""))
-    monkeypatch.setattr(suser_cog, "_search_relationships_and_dms", lambda t, q: [])
+    live_suser = sys.modules.get("stormgod_cog_suser") or suser_cog
+    for _mod in {suser_cog, live_suser}:
+        monkeypatch.setattr(_mod, "_fetch_guilds", lambda t: ([{"id": "1", "name": "TestSrv"}], 200, ""))
+        monkeypatch.setattr(_mod, "scan_guilds_gently", lambda t, g, q, **kw: ([("1", "TestSrv", [{"user": {"id": "77", "username": "rayzien", "global_name": "Rayzien"}, "nick": ""}])], 1, 0, ""))
+        monkeypatch.setattr(_mod, "_search_relationships_and_dms", lambda t, q: [])
     orig_thread = threading.Thread
 
     def _capture_thread(*a, **kw):
@@ -2859,7 +2862,8 @@ def test_commands_fixes_search_suser_trigger_say_emoji_sticker_purge_ascii(tmp_p
         bg_threads.append(t)
         return t
 
-    monkeypatch.setattr(suser_cog.threading, "Thread", _capture_thread)
+    for _mod in {suser_cog, live_suser}:
+        monkeypatch.setattr(_mod.threading, "Thread", _capture_thread)
     before = len(sent_msgs)
     commands.execute(".suser rayzien", ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", None, lambda *a: None)
     for t in bg_threads:
@@ -2889,6 +2893,8 @@ def test_commands_fixes_search_suser_trigger_say_emoji_sticker_purge_ascii(tmp_p
 
     # 5. emoji_commands cache isolation across tokens + REST fallback on send
     emoji_commands.EMOJI_CACHE.clear()
+    utils.clear_discord_rest_state(tok_a)
+    utils.clear_discord_rest_state(tok_b)
 
     def _fake_emoji_get(url, headers=None, timeout=10):
         tok = (headers or {}).get("Authorization", "")
