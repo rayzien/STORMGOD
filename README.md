@@ -2,15 +2,15 @@
 
 <img src="assets/app_icon.png" alt="Project Storm God App Icon" width="140" />
 
-# ⚡ PROJECT STORM GOD v4.0.0
+# PROJECT STORM GOD v4.0.0
 
-**The Ultimate Discord Utility, Automation, and Media Manager Framework**
+**Modular Discord Utility, OSINT, Automation, and Media Engine**
 
 [![Python Version](https://img.shields.io/badge/Python-3.10%2B-blue.svg?style=for-the-badge&logo=python)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 [![Developed By](https://img.shields.io/badge/Developer-rayzien-00F3FF.svg?style=for-the-badge&logo=github)](https://github.com/rayzien)
 
-*A lightweight but incredibly powerful Discord automation framework featuring a responsive Web UI Dashboard, Nitro-bypass emoji and sticker managers, YT-DLP music streaming, and real-time active listeners.*
+*A modular Discord utility, OSINT, and media framework with pure-ASCII animated terminal replies, plug-and-play cogs, Always-Awake cloud resilience, Saved & Tracked User Profiles Vault, and optional Supabase cloud persistence.*
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/rayzien/STORMGOD)
 
@@ -18,159 +18,63 @@
 
 ---
 
-## ⚠️ STAR THIS REPOSITORY
+## Core Capabilities
 
-> [!IMPORTANT]
-> **⭐ STAR AND FORK THIS REPOSITORY TO SUPPORT DEVELOPMENT! ⭐**
-> 
-> Project Storm God is built and maintained by **[rayzien](https://github.com/rayzien)**. Please support the project by leaving a Star! It helps keep this framework alive, updated, and completely free.
-
----
-
-## 🚀 SEO & WHY PROJECT STORM GOD IS THE BEST DISCORD AUTOMATION TOOL
-
-Project Storm God is a highly advanced **Discord Automation Framework** designed to give you unprecedented control over your Discord account capabilities. Whether you're looking for a **Discord Music Bot using YT-DLP**, a way to **Use Custom Discord Emojis without Nitro**, a global **Sticker Manager**, or an **AFK Autoresponder**, Storm God does it all through an elegant, glassmorphic Web UI dashboard.
-
-### ✨ Core Features
-
-1. **😎 Nitro-Bypass Emoji Manager** 
-   - Type `.efind` to instantly catalog every custom emoji in a server.
-   - Use `.e <name>` or `.e <number>` to send custom emojis as high-quality image links anywhere—**no Discord Nitro required!**
-   - Search across all your servers instantly with `.esearch`.
-
-2. **🎨 Global Sticker Manager**
-   - Easily scrape and save all custom stickers from any server using `.add sticker`.
-   - Build a massive global collection (`.c`) and send stickers to any channel simply by typing `.sticker <name>`.
-
-3. **🎵 Multi-Source Music Downloader & Player (`yt-dlp`)**
-   - **Direct download (`.mdl <url or query>`)** from YouTube, SoundCloud, Bandcamp, TikTok, Instagram, X, Reddit, Twitch, Vimeo, and 1000+ `yt-dlp` sites.
-   - **Real-time search (`.msearch <query>`)** with site prefixes (`yt:`, `sc:`, `bil:`, `dm:`) and playlist URLs — shows numbered pages (`1 2 3 4...`).
-   - **Pagination & batch download (`.ms` / `.mn`)**: `.ms n` (next page), `.ms p` or `.mn p` (previous page), `.ms 1` or `.ms 1 2 3 4` or `.ms 1-4` (download one or multiple tracks asynchronously).
-   - **Quality presets (`.mq`)**: `.mq show` lists all presets + default; `.mq set highest` switches to highest quality (`highest`, `flac`, `high` [default], `medium`, `low`).
-   - Live player & voice stream helpers: `.mplay`, `.mqueue`, `.mstop`, `.skip`, `.minfo`, `.vcmusic`, and `.vcvideo`.
-
-4. **🎬 Multi-Source Video Downloader & Web Extractor**
-   - **Direct download (`.vdl <url or query>`)** from YouTube, TikTok, Instagram, X, Reddit, Twitch, Vimeo, Dailymotion, Bilibili, and 1000+ sites.
-   - **Real-time search & pagination**: `.vsearch <query>`, `.vs n` / `.vs p` / `.vn p`, and `.vs 1` / `.vs 1 2 3 4` / `.vs 1-4` to download one or multiple videos.
-   - **Video quality presets (`.vq`)**: `.vq show` and `.vq set highest` (`highest`/4K, `1440p`, `1080p` [default], `720p`, `480p`, `360p`, `low`).
-   - **Web Video Extractor (`.extract <url>`)**: extracts downloadable & streamable video URLs from any public webpage using `yt-dlp` first with a generic HTML fallback (`<video>`, `<source>`, OpenGraph `og:video`, Twitter player cards, JSON-LD `VideoObject`, `<iframe>` embeds, and `.m3u8`/`.mpd`/`.mp4`/`.webm` links).
-     - `.extract n` / `.extract p` — paginate extracted streams
-     - `.extract dl <num>` (or `.xdl <num>`) — download video stream
-     - `.extract audio <num>` — download audio only
-     - `.extract raw <num>` — print plain direct stream URL (for VLC, mpv, or browser)
-
-5. **🧩 Plug-and-Play Cog System Manager**
-   - Drop any `.py` file into `cogs/` to extend STORM GOD with zero edits to core routing — loaded cog commands appear automatically in `.help`.
-   - Manage live in chat (`.cog`, `.cogs`, `.plugin`, `.plugins`):
-     - `.cog list` — show all discovered cogs and status (`LOADED` / `DISABLED` / `UNLOADED` / `ERROR`)
-     - `.cog info <name>` — inspect version, author, commands, aliases, hooks, and errors
-     - `.cog load <name>` / `.cog unload <name>` / `.cog reload [name|all]` — hot-reload without restarting
-     - `.cog enable <name>` / `.cog disable <name>` — toggle persistently (`disabled_cogs` in `config.txt`)
-     - `.cog create <name>` — scaffold a ready-to-edit cog template in `cogs/<name>.py` and load it live
-
-6. **💾 Message Saver (SQLite Database)**
-   - Built as a plug-and-play cog (`cogs/saved.py`) storing messages in `data/saved_messages.db`:
-     - `.save [optional note]` — **reply to any message** to save its full content, author, attachments, embeds, timestamp, jump link, and note (duplicate-safe).
-     - `.saved` / `.saved list <page>` — browse saved messages
-     - `.saved <id>` / `.saved view <id>` — view full saved message content & links
-     - `.saved search <query>` — search content, author, and notes
-     - `.saved del <id>` / `.saved clear confirm` — delete one or all saved entries
-
-7. **⚙️ Ultimate Utility Arsenal**
-   - **User Finder (`.suser` &amp; Live Web Search)**: Search users as you type from the homepage User Finder bar across all servers, friends, and DMs by username, global display name, nickname, or User ID (including `.suser <server_id | all | this> <name>` with pagination), and inspect full profiles (banner, avatar, bio, pronouns, mutual servers, and connected accounts).
-   - **Snipe (`.snipe`)**: Retrieve deleted messages instantly.
-   - **AFK Mode (`.afk`)**: Set custom away messages.
-   - **Keyword Auto-Responder (`.autoreply`)**: Automatically reply to specific phrases dynamically.
-   
-8. **🖼️ Premium Glassmorphism Help Renderer**
-   - Type `.help` to generate a gorgeous, dynamically-rendered image dashboard utilizing Google Fonts and custom gradient UI cards.
-   - Fully interactive Discord buttons for fast category navigation.
-
-9. **💻 Real-Time Web Dashboard &amp; Profile Management**
-   - Control your active user tokens cleanly (automatic normalization, live reload without tight retry loops), target channels, and automation loops from the Web GUI running on localhost.
-   - View live Discord profile cards (animated PFP, banner/accent, About Me bio, presence status, and custom status) and update status, custom status, or bio directly from **Profiles**.
+1. **Pure-ASCII Terminal Output & Text Animations**
+   - Every command renders clean pure-ASCII framed terminal output with real-time in-place text edit animations (`commands/ascii_ui.py`), with zero image-card dependencies or emoji clutter.
+2. **Always-Awake Systems (`awake_engine.py` & `.awake`)**
+   - Keeps Render Web Services, Discord Gateway sockets, Supabase (`ping_health`), and local Windows hosts continuously responsive via SSRF-hardened self-pings, 30s Gateway watchdog healing, and `.github/workflows/keep_awake.yml`.
+3. **Media Downloader, Extractor, Voice Messages & VC E2EE**
+   - Music & video downloads via `yt-dlp` + SoundCloud/site fallbacks (`.mdl`, `.vdl`, `.msearch`, `.vsearch`, `.extract`, `.xdl`), native Discord voice messages (`.vmsg`), and Discord Voice Gateway v8 + DAVE E2EE streaming (`.vcjoin`, `.vcmusic`, `.vcvideo`, `.mplay`).
+4. **AFK Auto-Responder, Keyword Triggers, Saved Messages & Private/Public Mode**
+   - Works even while Discord presence is **Online** across DMs and `@mention`/replies (`.afk`), keyword triggers (`.trigger`), message vault (`.save`/`.saved`), and instant **Private / Public** access mode switching (`.mode` & Settings/Profiles UI).
+5. **Searchable Web Settings UI, Per-Cog Toggles, OSINT Category & Profile Vault**
+   - Search Settings live via `#settings-search-input` (`pages/settings.html`).
+   - Enable or disable entire categories (**Core**, **Utility/Recon/Productivity**, **OSINT Intelligence**) or any individual cog cleanly via `/api/cogs` -> `disabled_cogs`.
+   - Bookmark and actively monitor Discord profiles from **Home User Finder** (`SAVE PROFILE` / `TRACK PROFILE`) and review recorded changes in **Profiles Vault** (`pages/profiles.html`).
 
 ---
 
-### 🧩 Quick Command Reference
+## Modular Plug-and-Play Cogs (`cogs/`)
 
-| Category | Commands |
-|---|---|
-| **Music Downloader** | `.mdl <url>`, `.msearch <query>`, `.ms n`, `.ms p` / `.mn p`, `.ms 1 2 3 4` / `1-4`, `.mq show`, `.mq set highest` |
-| **Video Downloader** | `.vdl <url>`, `.vsearch <query>`, `.vs n`, `.vs p` / `.vn p`, `.vs 1 2 3 4` / `1-4`, `.vq show`, `.vq set highest` |
-| **Web Extractor** | `.extract <url>`, `.extract n` / `p`, `.extract dl <n>` / `.xdl <n>`, `.extract audio <n>`, `.extract raw <n>` |
-| **Cog Manager** | `.cog list`, `.cog info <name>`, `.cog load/unload/reload <name>`, `.cog enable/disable <name>`, `.cog create <name>` |
-| **Message Saver** | `.save [note]` *(reply)*, `.saved [list <p> \| <id> \| search <q> \| del <id> \| clear confirm]` |
-| **Liked Media** | `.like [music\|video] <url/query>`, `.like last`, `.mlike`, `.vlike`, `.liked [all\|music\|video\|search <q>\|dl <id>\|del <id>]` |
-| **User Finder** | `.suser <server_id \| this \| all> <name>`, `.suser n` / `p` |
+Every `.py` module inside `cogs/` (except `_*.py` shared helpers) hot-loads cleanly via `cog_manager.py`, obeys per-command `owner_only` checks in Public mode, and ships as its own tagged GitHub Release (`c-*`):
 
-> Files downloaded with `.mdl`, `.vdl`, `.ms`, `.vs`, and `.xdl` are saved under `downloads/music/` and `downloads/video/` (gitignored) and uploaded directly to chat when within Discord's file-size limit. Saved messages are stored in `data/saved_messages.db` (gitignored).
-
----
-
-## 🧩 PLUG-AND-PLAY COGS
-
-STORM GOD includes a hot-reloadable cog manager (`cog_manager.py`). Every `.py` file inside `cogs/` (except files starting with `_`) is automatically discovered and loaded on the first command/message event—no edits to `commands/__init__.py` or `help_command.py` needed.
-
-### Included Cogs
-
-| Cog | File | Default | Commands (Aliases) | What It Does |
+| Cog Release | File | Category | Commands (Highlights) | What It Does |
 |---|---|---|---|---|
-| **`extract`** | `cogs/extract.py` | Enabled | `.extract` (`.vextract`, `.ext`, `.stream`), `.xdl` | Extracts downloadable/streamable video URLs from public websites via `yt-dlp` + HTML/OG/JSON-LD/HLS/DASH fallback |
-| **`saved`** | `cogs/saved.py` | Enabled | `.save`, `.saved` (`.saves`, `.savedlist`) | Saves replied-to messages (text, author, attachments, embeds, jump link, note) to Supabase `storm_saved_messages` (SQLite fallback) |
-| **`likes`** | `cogs/likes.py` | Enabled | `.like`, `.mlike`, `.vlike`, `.liked` (`.favs`, `.favorites`), `.mliked`, `.vliked` | Stores liked music & videos in separate Supabase `storm_liked_media` DB (`data/liked_media.db` fallback) |
-| **`suser`** | `cogs/suser.py` | Enabled | `.suser` (`.finduser`, `.searchuser`) | Searches users by username, global display name, or nickname in one server ID, `this`, or `all` servers |
-| **`example`** | `cogs/example.py` | Disabled | `.hello` | Minimal starter template showing how to build a custom cog (enable with `.cog enable example`) |
+| [`c-text-tools`](https://github.com/rayzien/STORMGOD/releases/tag/c-text-tools) | `cogs/c-text-tools.py` | Modular | `.ascii`, `.mock`, `.spoiler`, `.embed` | ASCII banner art, mock-case converter, spoiler blocks, pure-ASCII embeds |
+| [`c-lookups`](https://github.com/rayzien/STORMGOD/releases/tag/c-lookups) | `cogs/c-lookups.py` | Modular | `.crypto`, `.stock`, `.weather`, `.define`, `.tz`, `.github`, `.reddit`, `.movie`, `.tv`, `.anime`, `.manga` | Live CoinGecko, Yahoo Finance, Open-Meteo, DictionaryAPI, TZ conversion, GitHub, Reddit, TVMaze, AniList/Kitsu |
+| [`c-presence`](https://github.com/rayzien/STORMGOD/releases/tag/c-presence) | `cogs/c-presence.py` | Modular | `.rp`, `.playing`, `.streaming`, `.listening`, `.watching` | Gateway OP 3 Rich Presence with buttons and timestamps (owner-only) |
+| [`c-profile-tools`](https://github.com/rayzien/STORMGOD/releases/tag/c-profile-tools) | `cogs/c-profile-tools.py` | Modular | `.av`, `.banner`, `.srvicon`, `.saveprofile`, `.trackprofile` | High-res avatar/banner/icon links plus persistent Saved & Tracked User Profiles |
+| [`c-macros`](https://github.com/rayzien/STORMGOD/releases/tag/c-macros) | `cogs/c-macros.py` | Modular | `.macro`, `.autoreact` | Text shortcut auto-expansion (`PATCH`) & keyword auto-reactions (`PUT`) |
+| [`c-chat-utils`](https://github.com/rayzien/STORMGOD/releases/tag/c-chat-utils) | `cogs/c-chat-utils.py` | Modular | `.firstmsg`, `.ghostping`, `.typing`, `.exportchat`, `.translate`, `.transcribe`, `.srvbackup`, `.mutuals` | First message link, ghost ping log, typing spoof/hide, chat exporter, live translation, STT voice transcription, server backup, mutual finder |
+| [`c-recon`](https://github.com/rayzien/STORMGOD/releases/tag/c-recon) | `cogs/c-recon.py` | Modular | `.perms`, `.hiddenchannels`, `.roles`, `.steal`, `.srvbanner`, `.vctrack`, `.botdetect`, `.webhookinfo`, `.inviteinfo`, `.acttrack` | Permissions calculator, hidden channel scanner, role hierarchy, emoji stealer, server assets, VC & activity event trackers, bot scanner, webhook/invite inspectors |
+| [`c-productivity`](https://github.com/rayzien/STORMGOD/releases/tag/c-productivity) | `cogs/c-productivity.py` | Modular | `.calc`, `.run`, `.jsonfmt`, `.regex`, `.passgen`, `.todo`, `.habit`, `.pomo`, `.clip`, `.sysstats`, `.speedtest`, `.upload`, `.note` | Safe AST calculator, isolated Python/JS runner, JSON/regex dev tools, passgen, SQLite todo/habit/notes, Pomodoro, clipboard, host stats, speedtest, confined uploader |
+| [`c-osint-discord`](https://github.com/rayzien/STORMGOD/releases/tag/c-osint-discord) | `cogs/c-osint-discord.py` | OSINT | `.snowflake`, `.userhist`, `.heatmap`, `.badges`, `.inviteresolve` | Snowflake decoder, username/avatar history tracker, activity heatmap & TZ inference, profile flag parser, invite metadata resolver |
+| [`c-osint-network`](https://github.com/rayzien/STORMGOD/releases/tag/c-osint-network) | `cogs/c-osint-network.py` | OSINT | `.dns`, `.whois` (`.iplookup`, `.domain`), `.crt`, `.headers`, `.asn`, `.redirect` | DoH DNS records, RDAP WHOIS, SSL CT subdomain search, HTTP header/stack detection, ASN/BGP geo lookup, SSRF-checked redirect tracer |
+| [`c-osint-identity`](https://github.com/rayzien/STORMGOD/releases/tag/c-osint-identity) | `cogs/c-osint-identity.py` | OSINT | `.usercheck`, `.ghcommits`, `.gravatar`, `.steam` | Multi-platform username probe, GitHub public commit emails, Gravatar MD5/SHA256 lookup, SteamID converter & ban check |
+| [`c-osint-media`](https://github.com/rayzien/STORMGOD/releases/tag/c-osint-media) | `cogs/c-osint-media.py` | OSINT | `.exif`, `.revimg`, `.wayback`, `.gistsearch` | Pillow EXIF inspector, Lens/Yandex/TinEye/SauceNAO links, Wayback oldest/newest snapshots, public code/gist search |
+| `extract` | `cogs/extract.py` | Core | `.extract`, `.xdl` | Video URL extractor (`yt-dlp` + HTML/HLS/DASH fallback) |
+| `saved` | `cogs/saved.py` | Core | `.save`, `.saved` | Saved messages archive (`storm_saved_messages` / SQLite) |
+| `likes` | `cogs/likes.py` | Core | `.like`, `.mlike`, `.vlike`, `.liked` | Liked music & video bookmarks (`storm_liked_media` / SQLite) |
+| `suser` | `cogs/suser.py` | Core | `.suser` (`.finduser`) | Cross-server user search & full profile lookup |
+| `example` | `cogs/example.py` | Core | `.hello` | Disabled starter cog template (enable via `.cog enable example`) |
 
-### How Cogs Run & How to Manage Them
-
-1. **Automatic Startup**
-   - When the bot receives commands or messages, `CogManager.bootstrap()` scans `cogs/`, skips any cog listed in `disabled_cogs` (in `config.txt`) or marked `"enabled": False` in `COG`, and calls each cog's `setup(registry)` (or loads its `COMMANDS` dict).
-   - Loaded cog commands automatically register in `.help` and can hook into `on_message` and `on_message_delete`.
-2. **Live Management in Discord Chat** (`.cog`, `.cogs`, `.plugin`, `.plugins`)
-   ```text
-   .cog list                 # Show all cogs and their status (LOADED / DISABLED / UNLOADED / ERROR)
-   .cog info <name>          # View version, author, commands, aliases, hooks, and errors
-   .cog load <name>          # Load an unloaded cog live
-   .cog unload <name>        # Unload a cog and unregister its commands/hooks
-   .cog reload <name|all>    # Hot-reload one or all cogs without restarting the bot
-   .cog enable <name>        # Enable and persist in config.txt
-   .cog disable <name>       # Disable and persist in config.txt
-   .cog create <name>        # Scaffold a new cog in cogs/<name>.py and load it immediately
-   ```
-3. **Create Your Own Cog**
-   Run `.cog create mycog`, or drop a file at `cogs/mycog.py`:
-   ```python
-   COG = {
-       "name": "mycog",
-       "version": "1.0.0",
-       "author": "you",
-       "description": "Custom cog",
-       "enabled": True,
-   }
-
-   def handle_pingme(ctx):
-       return [f"Hi {ctx.author_name}!"], "MYCOG", f"Hi **{ctx.author_name}**!"
-
-   def setup(registry):
-       registry.register_command("pingme", handle_pingme, desc="Say hi.", usage=".pingme")
-   ```
-   Then run `.cog reload all` (or `.cog load mycog`) in chat to activate it immediately.
+### Managing Cogs Live
+- **In Chat:** `.cog list`, `.cog info <name>`, `.cog enable <name>`, `.cog disable <name>`, `.cog reload <name|all>`, `.cog create <name>`
+- **In Web Settings (`/pages/settings.html`):** Use **Search Settings** (`#settings-search-input`) to filter modules, toggle categories or individual cogs live in **Modular Cogs Switchboard** and **OSINT Intelligence Category**, and customize per-cog options (`MOD_1`, `MOD_2`, `MOD_3`, `OSINT_CFG`).
 
 ---
 
-## 📋 QUICK SETUP & DEPLOYMENT
+## Quick Setup & Deployment
 
 ### 1. Prerequisites
 - **Python 3.10+**
-- `ffmpeg` installed and added to your system PATH (required for audio conversion, video merging, and music streaming).
-- Keep `yt-dlp` up to date (`pip install -U yt-dlp`) for reliable YouTube extraction.
+- `ffmpeg` on `PATH` (audio conversion, voice messages, and VC streaming).
 
 ### 2. Installation
-Clone the repository from **rayzien**:
 ```bash
-git clone https://github.com/rayzien/stormgod.git
-cd stormgod
+git clone https://github.com/rayzien/STORMGOD.git
+cd STORMGOD
 pip install -r requirements.txt
 ```
 
@@ -178,53 +82,24 @@ pip install -r requirements.txt
 Copy `.env.example` to `.env`:
 ```ini
 PROJECT_NAME=STORM GOD
-
-# Optional: keep your Discord token here, OR leave it blank and store it
-# in Supabase table `storm_config` (key='token', category='auth').
 DISCORD_TOKEN=
 
-# Optional: Supabase database (all tables use the `storm_` prefix)
+# Optional Supabase Cloud Sync (all tables use storm_* prefix)
 USE_SUPABASE=true
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_PUBLISHABLE_KEY=your_publishable_key
 SUPABASE_SECRET_KEY=your_secret_or_service_role_key
 ```
-To set up tables on a Supabase project without affecting any existing tables, run [supabase_schema.sql](supabase_schema.sql):
-- **`storm_config`** — tokens, API keys, prefix, quality settings, and `disabled_cogs`
-- **`storm_saved_messages`** — messages saved via `.save` / `.saved` (falls back to local SQLite if Supabase is disabled)
-- **`storm_media_history`** — history of all downloaded music & videos (falls back to `data/media_history.db`)
-- **`storm_liked_media`** — separate database for liked music & videos via `.like` / `.liked` (falls back to `data/liked_media.db`)
-- **`storm_history`** — optional event history table
+Apply [supabase_schema.sql](supabase_schema.sql) for Supabase (`storm_config`, `storm_saved_messages`, `storm_media_history`, `storm_liked_media`, `storm_history`). Local modular state (saved/tracked profiles, todos, habits, notes, user history) persists cleanly in `data/storm_modules.db`.
 
-Row Level Security (RLS) is enabled on all `storm_*` tables with no anonymous read policies, so `storm_config` stays private to your server-side `SUPABASE_SECRET_KEY` / `service_role` key.
-
-*(Config precedence: local `config.txt` overlaid by Supabase `storm_config` — which is authoritative when `RENDER=true` or `DOCKER=1` — with `.env` / env `DISCORD_TOKEN` fallback only if still unset. Never commit `.env` or share tokens. Self-botting is against Discord TOS.)*
-
-### 4. Running the Engine
-Start the backend and the Web UI simultaneously:
+### 4. Run Locally or Deploy on Render
 ```bash
 python main.py
 ```
-Open your browser and navigate to `http://localhost:8085` to access the Project Storm God control panel.
-
-### 5. One-Click Cloud Deployment (Render Docker)
-Click the **Deploy to Render** button at the top of this README (or connect your fork in Render using the included [`render.yaml`](render.yaml) Blueprint and [`Dockerfile`](Dockerfile)):
-- Uses **Docker** (`runtime: docker`, `USE_SUPABASE: "true"`) with automatic `/healthz` health checks and zero blocking prompts; set **only** your Supabase credentials (`SUPABASE_URL`, `SUPABASE_SECRET_KEY`) in Render Dashboard -> **Environment** (all tokens and settings remain inside Supabase `storm_config`, with optional `DASHBOARD_PASSWORD` to lock the UI and zero secrets committed to Git).
-- Single-port cloud fallbacks built in: if WebSocket port `8086` is unavailable over HTTPS/cloud proxies, the Web UI automatically switches to **Server-Sent Events (`/api/events`)** and **HTTP state polling (`/api/state`)**, and boots safely even before a token or `config.txt` is created.
-
-See [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md) for full details.
+Open `http://localhost:8085`. On Render Blueprint (`render.yaml` + `Dockerfile`), configure `SUPABASE_URL`, `SUPABASE_SECRET_KEY` (and optional `DASHBOARD_PASSWORD`), then optionally set GitHub Actions variable `RENDER_HEALTH_URL` for external `/healthz` pinging via `.github/workflows/keep_awake.yml`.
 
 ---
 
-## 👨‍💻 CREDITS & AUTHOR
+## Author
 
-**PROJECT STORM GOD** was conceptualized, designed, and developed by **rayzien**.
-- **GitHub**: [rayzien](https://github.com/rayzien)
-
-If this project helped you, please consider giving it a star on GitHub! 
-
----
-
-<div align="center">
-<i>Built for efficiency. Designed by rayzien.</i>
-</div>
+Built and maintained by **[rayzien](https://github.com/rayzien)**.
