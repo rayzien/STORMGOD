@@ -154,7 +154,7 @@ def safe_public_get(
 
     hops = []
     for _ in range(max_redirects + 1):
-        if not awake_engine.is_safe_public_url(curr):
+        if not awake_engine.is_safe_public_url(curr, resolve_dns=True):
             return False, f"Blocked unsafe or private URL: {curr}", b"" if as_bytes else ""
         try:
             resp = requests.get(
@@ -219,7 +219,7 @@ def trace_public_redirects(url: str, headers=None, timeout: int = 8, max_hops: i
 
     hops = []
     for idx in range(max_hops + 1):
-        if not awake_engine.is_safe_public_url(curr):
+        if not awake_engine.is_safe_public_url(curr, resolve_dns=True):
             return False, f"Blocked unsafe hop URL: {curr}", hops
         try:
             r = requests.head(curr, headers=req_headers, timeout=timeout, allow_redirects=False)

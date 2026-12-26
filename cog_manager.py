@@ -36,9 +36,9 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
-from utils import BASE_DIR, read_config, write_config
+from utils import read_config, write_config
 
-COGS_DIR = os.path.join(BASE_DIR, "cogs")
+COGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cogs")
 _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_\-]{0,48}$")
 
 
@@ -367,9 +367,30 @@ def setup(registry):
 
     def set_category_enabled(self, names: List[str], enabled: bool):
         results = []
+        clean_names = []
         for raw_name in (names or []):
-            ok, msg = self.enable_cog(raw_name) if enabled else self.disable_cog(raw_name)
-            results.append({"name": str(raw_name), "ok": bool(ok), "msg": msg})
+            key = (raw_name or "").strip().lower()
+            if _SAFE_NAME_RE.match(key):
+                clean_names.append(key)
+            else:
+                results.append({"name": str(raw_name), "ok": False, "msg": f"Invalid cog name '{raw_name}'."})
+        if not clean_names:
+            return results
+        with self._lock:
+            disabled = self._get_disabled_set()
+            if enabled:
+                disabled.difference_update(clean_names)
+            else:
+                disabled.update(clean_names)
+            self._save_disabled_set(disabled)
+            for key in clean_names:
+                if enabled:
+                    ok, msg = self.load_cog(key, respect_default_enabled=False)
+                else:
+                    if key in self._loaded:
+                        self.unload_cog(key)
+                    ok, msg = True, f"Disabled cog '{key}' (saved to config)."
+                results.append({"name": key, "ok": bool(ok), "msg": msg})
         return results
 
     def dispatch_command(self, cmd: str, ctx: CogContext):

@@ -230,6 +230,9 @@ def _should_redact_tokens():
     )
 
 
+_SECRET_CREDENTIAL_KEYS = ("stt_api_key", "huggingface_token")
+
+
 def _redact_config_for_client(cfg):
     out = dict(cfg or {})
     redact = _should_redact_tokens()
@@ -238,6 +241,11 @@ def _redact_config_for_client(cfg):
             tok = normalize_token(out.get(k) if isinstance(out.get(k), str) else "")
             out[f"{k}_configured"] = bool(tok and tok != "YOUR_TOKEN_HERE")
             if redact:
+                out[k] = ""
+        elif k in _SECRET_CREDENTIAL_KEYS:
+            val = str(out.get(k) or "").strip()
+            out[f"{k}_configured"] = bool(val)
+            if val:
                 out[k] = ""
     return out
 

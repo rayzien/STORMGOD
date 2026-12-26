@@ -322,7 +322,7 @@ def handle_reddit(ctx):
     if len(ctx.args) < 2:
         usage = f"Usage: {ctx.prefix}reddit <subreddit> [top|hot|new]"
         return [usage], "SUBREDDIT TOP POSTS", usage
-    sub = re.sub(r"[^A-Za-z0-9_]", "", ctx.args[1].lstrip("r/"))
+    sub = re.sub(r"[^A-Za-z0-9_]", "", re.sub(r"^/?r/", "", ctx.args[1].strip(), flags=re.I))
     sort = (ctx.args[2].lower() if len(ctx.args) > 2 else "top")
     if sort not in ("top", "hot", "new", "rising"):
         sort = "top"

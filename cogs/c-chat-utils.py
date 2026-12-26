@@ -5,6 +5,7 @@ Hooks: on_message, on_message_delete
 """
 
 from collections import deque
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import time
 
 import requests
 
+import awake_engine
 from cogs._shared import DEFAULT_UA, ascii_clean, clamp_text, confine_path, safe_public_get, utc_now_str
 from utils import BASE_DIR, discord_api_headers, get_self_id, read_config, safe_session_user, send_text_to_discord, write_config
 
@@ -114,12 +116,18 @@ def handle_ghostping(ctx):
 def handle_typing(ctx):
     sub = ctx.args[1].lower() if len(ctx.args) > 1 else "status"
     cid = str(ctx.channel_id or "")
-    key = (str(ctx.token or "")[:12], cid)
+    tok_hash = hashlib.sha256(str(ctx.token or "").encode("utf-8")).hexdigest()[:12]
+    key = (tok_hash, cid)
 
     if sub in ("hide", "cloak") and len(ctx.args) > 2:
         val = "true" if ctx.args[2].lower() in ("on", "true", "1", "yes") else "false"
         write_config({"typing_hide_all": val})
-        return [f"Typing Indicator Hide: {val.upper()}"], "TYPING CONTROL", f"Outgoing typing hide set to `{val.upper()}`."
+        if val == "true":
+            with _LOCK:
+                for ev in _TYPING_THREADS.values():
+                    ev.set()
+                _TYPING_THREADS.clear()
+        return [f"Typing Indicator Hide: {val.upper()}"], "TYPING CONTROL", f"Typing spoof & indicator hide set to `{val.upper()}`."
 
     if sub == "status":
         hide_on = str(read_config().get("typing_hide_all") or "false").lower() == "true"
@@ -129,18 +137,29 @@ def handle_typing(ctx):
         return lines, "TYPING STATUS", f"Active typing spoofers: `{spoof_count}` | Hide outgoing: `{'ON' if hide_on else 'OFF'}`"
 
     if sub in ("off", "stop"):
+        stop_all = len(ctx.args) > 2 and ctx.args[2].lower() == "all"
         with _LOCK:
-            ev = _TYPING_THREADS.pop(key, None)
-            if sub == "stop" and len(ctx.args) > 2 and ctx.args[2].lower() == "all":
+            if stop_all:
+                cnt = len(_TYPING_THREADS)
                 for e in _TYPING_THREADS.values():
                     e.set()
                 _TYPING_THREADS.clear()
+                ev = None
+            else:
+                cnt = 0
+                ev = _TYPING_THREADS.pop(key, None)
+        if stop_all:
+            if cnt:
+                return [f"Stopped all {cnt} active typing spoofer(s)."], "TYPING SPOOF", f"Stopped all `{cnt}` active typing spoofer(s)."
+            return ["No active typing spoofers running."], "TYPING SPOOF", "No active typing spoofers running."
         if ev:
             ev.set()
             return [f"Stopped continuous typing in #{cid}."], "TYPING SPOOF", f"Stopped typing spoof in `<#{cid}>`."
         return [f"No active typing spoofer in #{cid}."], "TYPING SPOOF", "No active typing spoofer in this channel."
 
     if sub in ("on", "start", "spoof"):
+        if str(read_config().get("typing_hide_all") or "false").lower() == "true":
+            return ["Typing Hide Mode is ON.", f"Run {ctx.prefix}typing hide off first."], "TYPING HIDDEN", "Typing Hide Mode is active; turn it off first."
         with _LOCK:
             old = _TYPING_THREADS.pop(key, None)
             if old:
@@ -161,7 +180,7 @@ def handle_typing(ctx):
         threading.Thread(target=_typing_loop, name=f"sg-typing-{cid}", daemon=True).start()
         return [f"Continuous typing spoof ACTIVE in #{cid}.", f"Stop with: {ctx.prefix}typing off"], "TYPING SPOOF", f"Continuous typing active in `<#{cid}>`."
 
-    usage = f"Usage: {ctx.prefix}typing <on|off|hide <on|off>|status>"
+    usage = f"Usage: {ctx.prefix}typing <on|off [all]|hide <on|off>|status>"
     return [usage], "TYPING CONTROL", usage
 
 
@@ -269,12 +288,15 @@ def _transcribe_audio_bytes(audio_bytes: bytes, ext: str = ".ogg"):
     stt_key = str(cfg.get("stt_api_key") or cfg.get("huggingface_token") or "").strip()
 
     if stt_key and stt_url:
+        if not awake_engine.is_safe_public_url(stt_url, resolve_dns=True):
+            return False, f"Blocked unsafe or private STT endpoint URL: {stt_url}"
         try:
             r = requests.post(
                 stt_url,
                 headers={"Authorization": f"Bearer {stt_key}", "User-Agent": DEFAULT_UA},
                 data=audio_bytes,
                 timeout=30,
+                allow_redirects=False,
             )
             if r.status_code == 200:
                 j = r.json()
@@ -434,7 +456,7 @@ def _on_message(msg, bot, token):
             _AUTO_TRANSLATE_COOLDOWN[cid] = now
         tgt = str(cfg.get("translate_target_lang") or "en").strip() or "en"
         ok, _, translated, detected = _translate_mymemory(content, target_lang=tgt)
-        if ok and detected and detected.lower() != tgt.lower() and translated.strip().lower() != content.lower():
+        if ok and detected and detected.split("-")[0].lower() != tgt.split("-")[0].lower() and translated.strip().lower() != content.lower():
             send_text_to_discord(token, cid, f"[TRANSLATE {detected}->{tgt}] {ascii_clean(author_name)}: {clamp_text(translated, 400)}", bot=bot)
 
 
@@ -469,7 +491,7 @@ def setup(registry):
     registry.register_command("typing", handle_typing, aliases=["spoof"], desc="Spoof continuous typing status or hide outgoing typing calls.", usage=".typing <on|off|hide on/off|status>", owner_only=True, category="modular")
     registry.register_command("exportchat", handle_exportchat, aliases=["chatexport", "dumpchat"], desc="Export recent channel messages to a local .txt or .json file.", usage=".exportchat [count] [txt|json]", owner_only=True, category="modular")
     registry.register_command("translate", handle_translate, aliases=["tr", "tl"], desc="Translate text or toggle channel auto-translation.", usage=".translate [lang] <text> | auto <on|off>", category="modular")
-    registry.register_command("transcribe", handle_transcribe, aliases=["stt", "voicetext"], desc="Transcribe a replied-to voice message or audio URL.", usage=".transcribe [url]", category="modular")
+    registry.register_command("transcribe", handle_transcribe, aliases=["stt", "voicetext"], desc="Transcribe a replied-to voice message or audio URL.", usage=".transcribe [url]", owner_only=True, category="modular")
     registry.register_command("srvbackup", handle_srvbackup, aliases=["backupservers", "guildbackup"], desc="Backup all joined server IDs and invite links cleanly to JSON.", usage=".srvbackup", owner_only=True, category="modular")
     registry.register_command("mutuals", handle_mutuals, aliases=["mutual"], desc="List mutual servers and mutual friends for a Discord user ID.", usage=".mutuals <user_id>", category="modular")
     registry.register_hook("on_message", _on_message)

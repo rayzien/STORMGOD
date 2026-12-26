@@ -103,10 +103,16 @@ def _eval_math(expr_raw: str):
         rt = ast.parse(rhs.strip(), mode="eval")
         f0 = _safe_eval_node(lt, {"x": 0.0}) - _safe_eval_node(rt, {"x": 0.0})
         f1 = _safe_eval_node(lt, {"x": 1.0}) - _safe_eval_node(rt, {"x": 1.0})
+        f2 = _safe_eval_node(lt, {"x": 2.0}) - _safe_eval_node(rt, {"x": 2.0})
         slope = f1 - f0
+        if abs((f2 - f1) - slope) > 1e-6:
+            raise ValueError("Only linear equations in 'x' are supported.")
         if abs(slope) < 1e-12:
             raise ValueError("No unique linear solution for x.")
         sol = -f0 / slope
+        res_err = _safe_eval_node(lt, {"x": sol}) - _safe_eval_node(rt, {"x": sol})
+        if abs(res_err) > 1e-5:
+            raise ValueError("Only linear equations in 'x' are supported.")
         return f"x = {round(sol, 8) if abs(sol - round(sol)) > 1e-9 else int(round(sol))}"
     tree = ast.parse(cleaned, mode="eval")
     res = _safe_eval_node(tree, {})
@@ -444,9 +450,10 @@ def handle_sysstats(ctx):
             ram_str = f"{used_gb:.1f}/{tot_gb:.1f} GB ({st.dwMemoryLoad}%)"
         elif os.path.exists("/proc/meminfo"):
             info = {}
-            for line in open("/proc/meminfo", "r", encoding="utf-8"):
-                k, v = line.split(":", 1)
-                info[k.strip()] = int(v.strip().split()[0])
+            with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+                for line in mf:
+                    k, v = line.split(":", 1)
+                    info[k.strip()] = int(v.strip().split()[0])
             tot = info.get("MemTotal", 0) / (1024 ** 2)
             avail = info.get("MemAvailable", 0) / (1024 ** 2)
             ram_str = f"{tot - avail:.1f}/{tot:.1f} GB"

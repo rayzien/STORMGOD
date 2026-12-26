@@ -818,8 +818,12 @@ document.addEventListener('DOMContentLoaded', () => {
         .catch(() => {});
     loadCogsSummary();
     loadAfkPanel();
-    loadSettingsCogs();
-    loadProfileVault();
+    if (document.getElementById('settings-cogs-grid') || document.getElementById('settings-osint-card')) {
+        loadSettingsCogs();
+    }
+    if (document.getElementById('profiles-vault-container') || document.getElementById('home-suser-section')) {
+        loadProfileVault();
+    }
 });
 
 function updateSentRepliesUI(items) {
@@ -3262,9 +3266,12 @@ function filterSettingsModules() {
         let rowHits = 0;
         rows.forEach(r => {
             const rh = String(r.dataset.search || r.textContent || '').toLowerCase();
-            const show = rh.includes(q) || cardHay.includes(q);
-            r.style.display = show ? (r.classList.contains('row-switch') ? 'flex' : 'block') : 'none';
             if (rh.includes(q)) rowHits++;
+        });
+        rows.forEach(r => {
+            const rh = String(r.dataset.search || r.textContent || '').toLowerCase();
+            const show = rowHits > 0 ? rh.includes(q) : cardHay.includes(q);
+            r.style.display = show ? (r.classList.contains('row-switch') ? 'flex' : 'block') : 'none';
         });
         const cardMatch = cardHay.includes(q) || rowHits > 0;
         card.style.display = cardMatch ? '' : 'none';
@@ -3298,12 +3305,40 @@ async function toggleSettingBool(cfgKey, switchId, defaultOn = true) {
     showToast(ok ? 'SETTINGS' : 'ERROR', ok ? `Updated ${cfgKey} = ${nextVal}.` : `Failed to update ${cfgKey}.`);
 }
 
+function _ensureCogToggleRow(cog) {
+    const cname = String((cog && cog.name) || '').trim().toLowerCase();
+    if (!cname || document.getElementById(`cogSwitch-${cname}`)) return;
+    const isOsint = cname.startsWith('c-osint-');
+    const host = document.getElementById(isOsint ? 'settings-osint-card' : 'settings-cogs-grid');
+    if (!host) return;
+    const cmds = Array.isArray(cog.commands) && cog.commands.length
+        ? ` (${cog.commands.map(c => '.' + c).slice(0, 4).join(', ')})`
+        : '';
+    const desc = String(cog.description || (cog.status === 'DISABLED' ? 'Disabled in config' : 'Plug-and-play cog')).trim();
+    const row = document.createElement('div');
+    row.className = 'row-switch sg-cog-row sg-search-row';
+    row.dataset.cog = cname;
+    row.dataset.search = `${cname} ${desc} ${(cog.commands || []).join(' ')}`.toLowerCase();
+    row.style.cssText = 'display:flex; justify-content:space-between; align-items:center;';
+    const activeCls = cog.status === 'LOADED' ? ' active' : '';
+    const safeName = _escapeHtml(cname);
+    row.innerHTML = `
+        <div>
+            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">${safeName}${_escapeHtml(cmds)}</span>
+            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">${_escapeHtml(desc)}</span>
+        </div>
+        <div class="toggle-switch${activeCls}" id="cogSwitch-${safeName}" onclick="toggleSingleCog('${safeName}')"></div>`;
+    host.appendChild(row);
+}
+
 function _applyCogsSummaryToSettings(data) {
     const cogs = Array.isArray(data && data.cogs) ? data.cogs : [];
     const statusMap = {};
     cogs.forEach(c => {
-        statusMap[String(c.name || '').toLowerCase()] = String(c.status || '').toUpperCase();
-        const sw = document.getElementById(`cogSwitch-${c.name}`);
+        const cname = String(c.name || '').toLowerCase();
+        statusMap[cname] = String(c.status || '').toUpperCase();
+        _ensureCogToggleRow(c);
+        const sw = document.getElementById(`cogSwitch-${cname}`);
         if (sw) {
             sw.className = 'toggle-switch' + (c.status === 'LOADED' ? ' active' : '');
         }

@@ -118,9 +118,9 @@ def handle_userhist(ctx):
     uid = m.group(1)
 
     with _HIST_LOCK, get_conn() as conn:
-        rows = [dict(r) for r in conn.execute("SELECT * FROM user_history WHERE user_id = ? ORDER BY id ASC LIMIT 30", (uid,)).fetchall()]
+        rows = [dict(r) for r in conn.execute("SELECT * FROM user_history WHERE user_id = ? ORDER BY id DESC LIMIT 30", (uid,)).fetchall()]
     prof_rows = list_profile_changes(uid, limit=20)
-    combined = rows + prof_rows
+    combined = sorted(rows + prof_rows, key=lambda r: (str(r.get("detected_at") or ""), int(r.get("id") or 0)))
 
     if not combined:
         return [f"No username/avatar history logged for {uid} yet.", "Updates are captured live via Gateway events."], "USER HISTORY", f"No history recorded yet for `{uid}`."
@@ -252,7 +252,9 @@ def handle_inviteresolve(ctx):
     if not code:
         return ["Invalid invite code."], "INVITE RESOLVER", "Invalid invite code."
 
-    st, data = _discord_req("GET", ctx.token or "anon", f"/invites/{code}", params={"with_counts": "true", "with_expiration": "true"}, bot=ctx.bot)
+    st, data = (0, {})
+    if ctx.token and ctx.token != "YOUR_TOKEN_HERE":
+        st, data = _discord_req("GET", ctx.token, f"/invites/{code}", params={"with_counts": "true", "with_expiration": "true"}, bot=ctx.bot)
     if st != 200 or not isinstance(data, dict) or not data.get("guild"):
         try:
             r = requests.get(f"https://discord.com/api/v10/invites/{code}?with_counts=true&with_expiration=true", headers={"User-Agent": DEFAULT_UA}, timeout=8)

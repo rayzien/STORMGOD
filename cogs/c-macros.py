@@ -123,7 +123,7 @@ def handle_autoreact(ctx):
 
     if sub == "list":
         if not rules:
-            return ["No auto-react rules set.", f"Add one: {ctx.prefix}autoreact add gg => :fire:"], "AUTO-REACT", "No auto-react rules set."
+            return ["No auto-react rules set.", f"Add one: {ctx.prefix}autoreact add gg => thumbsup:ID (or Unicode emoji)"], "AUTO-REACT", "No auto-react rules set."
         lines = [f"'{ascii_clean(k)}' -> {ascii_clean(v) or '[emoji]'}" for k, v in sorted(rules.items())[:20]]
         return lines, f"AUTO-REACT ({len(rules)})", f"Loaded `{len(rules)}` auto-react rule(s)."
 
@@ -186,7 +186,10 @@ def _on_message(msg, bot, token):
     if rules:
         lowered = content.lower()
         for kw, emoji_val in rules.items():
-            if kw and kw in lowered and emoji_val:
+            if not (kw and emoji_val):
+                continue
+            matched = bool(re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", lowered)) if kw[0].isalnum() else (kw in lowered)
+            if matched:
                 enc = _encode_reaction(emoji_val)
                 if enc:
                     _discord_req("PUT", token, f"/channels/{channel_id}/messages/{msg_id}/reactions/{enc}/@me", bot=bot)

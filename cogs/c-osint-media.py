@@ -167,7 +167,7 @@ def handle_wayback(ctx):
     raw = ctx.args[1].strip()
     if not raw.startswith(("http://", "https://")):
         raw = f"https://{raw}"
-    if not awake_engine.is_safe_public_url(raw):
+    if not awake_engine.is_safe_public_url(raw, resolve_dns=True):
         return [f"Blocked unsafe URL: {raw}"], "WAYBACK MACHINE", f"Blocked unsafe/private URL `{raw}`."
     tmo = _cfg_timeout()
 

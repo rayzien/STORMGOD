@@ -133,14 +133,22 @@ def handle_perms(ctx):
     cid = str(ctx.channel_id or "")
     uid = ""
     gid = str(ctx.guild_id or "")
+    explicit_cid = False
     for a in ctx.args[1:]:
-        m = re.search(r"(\d{15,22})", a)
-        if m and cid == str(ctx.channel_id or "") and a == ctx.args[1]:
-            cid = m.group(1)
-        elif m:
-            uid = m.group(1)
-    if len(ctx.args) >= 2 and ctx.args[1].isdigit():
-        cid = ctx.args[1]
+        um = re.fullmatch(r"<@!?(\d{15,22})>", a.strip())
+        cm = re.fullmatch(r"<#(\d{15,22})>", a.strip())
+        if um:
+            uid = um.group(1)
+        elif cm:
+            cid = cm.group(1)
+            explicit_cid = True
+        else:
+            m = re.search(r"(\d{15,22})", a)
+            if m and not explicit_cid and a == ctx.args[1]:
+                cid = m.group(1)
+                explicit_cid = True
+            elif m:
+                uid = m.group(1)
     uid = uid or (get_self_id(ctx.token) or str(ctx.author_id or ""))
 
     if not gid.isdigit():
@@ -414,7 +422,9 @@ def handle_inviteinfo(ctx):
     code = re.sub(r"[^A-Za-z0-9\-]", "", code)
     if not code:
         return ["Invalid invite code."], "INVITE INSPECTOR", "Invalid invite code."
-    st, data = _discord_req("GET", ctx.token or "anon", f"/invites/{code}", params={"with_counts": "true", "with_expiration": "true"}, bot=ctx.bot)
+    st, data = (0, {})
+    if ctx.token and ctx.token != "YOUR_TOKEN_HERE":
+        st, data = _discord_req("GET", ctx.token, f"/invites/{code}", params={"with_counts": "true", "with_expiration": "true"}, bot=ctx.bot)
     if st != 200 or not isinstance(data, dict) or not data.get("guild"):
         # Public unauthenticated fallback for Discord public invites
         try:
@@ -445,9 +455,7 @@ def _on_voice_state_update(payload, bot, token):
     if not uid:
         return
     watched = {x.strip() for x in str(read_config().get("recon_watch_vc_ids") or "").split(",") if x.strip()}
-    if watched and uid not in watched:
-        return
-    if not watched:
+    if not watched or uid not in watched:
         return
     cid = str(payload.get("channel_id") or "LEFT")
     gid = str(payload.get("guild_id") or "")

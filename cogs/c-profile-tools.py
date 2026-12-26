@@ -122,21 +122,37 @@ def handle_srvicon(ctx):
     return [f"Server : {gname} ({gid})", f"Icon   : {url}"], f"ICON: {gname.upper()[:28]}", url
 
 
+def _fetch_user_snapshot(token: str, uid: str, bot=None):
+    code_p, pdata = _discord_get(token, f"/users/{uid}/profile", bot=bot)
+    if code_p == 200 and isinstance(pdata, dict):
+        uobj = pdata.get("user") if isinstance(pdata.get("user"), dict) else pdata
+        up = pdata.get("user_profile") if isinstance(pdata.get("user_profile"), dict) else {}
+        if uobj.get("id"):
+            merged = dict(uobj)
+            merged.setdefault("bio", up.get("bio") or pdata.get("bio") or "")
+            return 200, merged
+    code_u, udata = _discord_get(token, f"/users/{uid}", bot=bot)
+    return code_u, udata
+
+
 def handle_saveprofile(ctx):
     uid = _extract_target_uid(ctx)
     if not uid.isdigit():
         return [f"Usage: {ctx.prefix}saveprofile <user_id> [note]"], "SAVE PROFILE", f"Usage: `{ctx.prefix}saveprofile <user_id>`"
     note = " ".join(ctx.args[2:]).strip() if len(ctx.args) > 2 else ""
-    code, udata = _discord_get(ctx.token, f"/users/{uid}", bot=ctx.bot)
-    av_url = discord_cdn_avatar(uid, udata.get("avatar", "") if code == 200 else "", size=_cfg_cdn_size())
-    ban_url = discord_cdn_banner(uid, udata.get("banner", ""), size=_cfg_cdn_size()) if code == 200 and udata.get("banner") else ""
+    code, udata = _fetch_user_snapshot(ctx.token, uid, bot=ctx.bot)
+    if code != 200 or not isinstance(udata, dict) or not udata.get("id"):
+        msg = udata.get("message", "") if isinstance(udata, dict) else ""
+        return [f"Failed to fetch Discord user {uid} (HTTP {code}): {msg}"], "SAVE PROFILE FAILED", f"Could not fetch profile for `{uid}` (HTTP {code})."
+    av_url = discord_cdn_avatar(uid, udata.get("avatar", ""), size=_cfg_cdn_size())
+    ban_url = discord_cdn_banner(uid, udata.get("banner", ""), size=_cfg_cdn_size()) if udata.get("banner") else ""
     ok, rec = save_profile_record({
         "user_id": uid,
-        "username": udata.get("username", "") if code == 200 else "",
-        "global_name": udata.get("global_name", "") if code == 200 else "",
+        "username": udata.get("username", ""),
+        "global_name": udata.get("global_name", ""),
         "avatar_url": av_url,
         "banner_url": ban_url,
-        "bio": udata.get("bio", "") if code == 200 else "",
+        "bio": udata.get("bio", ""),
         "note": note,
     })
     if not ok:
@@ -169,13 +185,14 @@ def handle_trackprofile(ctx):
     uid = m.group(1)
     snap = {}
     if turn_on:
-        code, udata = _discord_get(ctx.token, f"/users/{uid}", bot=ctx.bot)
-        if code == 200 and isinstance(udata, dict):
-            snap = {
-                "username": udata.get("username", ""),
-                "global_name": udata.get("global_name", ""),
-                "avatar_url": discord_cdn_avatar(uid, udata.get("avatar", ""), size=_cfg_cdn_size()),
-            }
+        code, udata = _fetch_user_snapshot(ctx.token, uid, bot=ctx.bot)
+        if code != 200 or not isinstance(udata, dict):
+            return [f"Could not resolve user {uid} to start tracking (HTTP {code})."], "TRACK PROFILE FAILED", f"Failed to fetch user `{uid}` (HTTP {code})."
+        snap = {
+            "username": udata.get("username", ""),
+            "global_name": udata.get("global_name", ""),
+            "avatar_url": discord_cdn_avatar(uid, udata.get("avatar", ""), size=_cfg_cdn_size()),
+        }
     ok, row = set_track_profile(uid, track=turn_on, snapshot=snap)
     if not ok:
         return [row.get("error", "Track failed")], "TRACK PROFILE", row.get("error", "Track failed.")
@@ -207,7 +224,7 @@ def _on_guild_member_update(payload, bot, token):
     check_and_record_profile_diff(
         uid,
         new_username=user.get("username"),
-        new_global_name=payload.get("nick") or user.get("global_name"),
+        new_global_name=user.get("global_name"),
         new_avatar=av,
     )
 
