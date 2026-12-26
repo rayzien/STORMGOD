@@ -168,7 +168,7 @@ class CogManager:
             self._bootstrapped = True
             disabled = self._get_disabled_set()
             for name in self.discover():
-                if name in disabled:
+                if name in disabled or name in self._loaded:
                     continue
                 self.load_cog(name, respect_default_enabled=True)
 
