@@ -1,0 +1,38 @@
+name: Keep StormGod Awake
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keep-awake:
+    name: External Healthz Keep-Alive Ping
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping deployed Render /healthz endpoint when configured
+        env:
+          RENDER_HEALTH_URL: ${{ vars.RENDER_HEALTH_URL }}
+          RENDER_HEALTH_SECRET_URL: ${{ secrets.RENDER_HEALTH_URL }}
+        run: |
+          TARGET="${RENDER_HEALTH_URL:-$RENDER_HEALTH_SECRET_URL}"
+          if [ -z "$TARGET" ]; then
+            echo "RENDER_HEALTH_URL repository variable/secret is not set; skipping external keep-awake ping."
+            exit 0
+          fi
+          TARGET="${TARGET%/}"
+          case "$TARGET" in
+            */healthz) PING_URL="$TARGET" ;;
+            *) PING_URL="${TARGET}/healthz" ;;
+          esac
+          echo "Pinging external keep-alive endpoint..."
+          code=$(curl -sS -L -o /dev/null -w "%{http_code}" --max-time 25 "$PING_URL" || true)
+          code="${code:-000}"
+          echo "Keep-alive response HTTP status: $code"
+          if [ "$code" -lt 200 ] || [ "$code" -ge 400 ]; then
+            echo "Health endpoint returned non-healthy status ($code)"
+            exit 1
+          fi

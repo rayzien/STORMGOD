@@ -95,10 +95,8 @@ def _trim(text, limit):
 
 
 def _headers(token):
-    return {
-        "Authorization": token,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-    }
+    from utils import discord_api_headers
+    return discord_api_headers(token, content_type=None)
 
 
 def _respect_rate_limit_headers(resp, cancel_event=None):
@@ -837,11 +835,11 @@ def _format_results_page(session, prefix):
     lines = [
         f"Query: \"{_trim(query, 26)}\" | Scope: {_trim(scope_label, 24)}",
         f"Matches: {total} | Page {page}/{total_pages}",
-        "──────────────────────────────────────────",
+        "------------------------------------------",
     ]
     text_lines = [
-        f"🔎 **[ USER SEARCH — \"{_trim(query, 40)}\" ]**",
-        f"Scope: `{scope_label}` | Matches: **{total}** | Page **{page}/{total_pages}**\n",
+        f"[USER SEARCH: \"{_trim(query, 40)}\"]",
+        f"Scope: {scope_label} | Matches: {total} | Page {page}/{total_pages}\n",
     ]
 
     for idx, u in enumerate(page_items, start=start_idx + 1):
@@ -866,7 +864,7 @@ def _format_results_page(session, prefix):
             f"> Servers: {srv_text}"
         )
 
-    lines.append("──────────────────────────────────────────")
+    lines.append("------------------------------------------")
     lines.append(f"Pages: {prefix}suser n (next) | {prefix}suser p (prev)")
     text_lines.append(f"\nPages: `{prefix}suser n` (next) | `{prefix}suser p` (prev)")
 
@@ -887,22 +885,16 @@ def handle_suser(ctx):
     if len(args) < 2:
         lines = [
             "DISCORD USER FINDER",
-            "──────────────────────────────────────────",
-            f"Single Server: {prefix}suser <server_id> <name>",
+            "------------------------------------------",
+            f"All Servers:   {prefix}suser <name>",
+            f"All Explicit:  {prefix}suser all <name>",
             f"This Server:   {prefix}suser this <name>",
-            f"All Servers:   {prefix}suser all <name>",
-            f"Pages:         {prefix}suser n  |  {prefix}suser p",
-            "──────────────────────────────────────────",
+            f"Single Server: {prefix}suser <server_id> <name>",
+            f"Pages:         {prefix}suser n | {prefix}suser p",
+            "------------------------------------------",
             "Matches username, global display name & nickname.",
         ]
-        text_msg = (
-            f"🔎 **[ USER FINDER ]**\n"
-            f"• `{prefix}suser <server_id> <name>` — Search inside a specific server\n"
-            f"• `{prefix}suser this <name>` — Search inside the current server\n"
-            f"• `{prefix}suser all <name>` — Search across all servers you're in\n"
-            f"• `{prefix}suser n` / `{prefix}suser p` — Turn result pages"
-        )
-        return lines, "USER FINDER GUIDE", text_msg
+        return lines, "USER FINDER GUIDE", ""
 
     sub = args[1].lower()
 
@@ -911,35 +903,39 @@ def handle_suser(ctx):
         session = SUSER_SESSIONS.get(sess_key)
         if not session or not session.get("results"):
             return (
-                [f"No active user search. Run {prefix}suser <server_id|all> <name> first."],
+                [f"No active user search. Run {prefix}suser <name> first."],
                 "NO SEARCH SESSION",
-                f"❌ No active user search. Run `{prefix}suser <server_id|all> <name>` first.",
+                "",
             )
         total_pages = max(1, math.ceil(len(session["results"]) / PER_PAGE))
         if sub in ("n", "next"):
             if session["page"] >= total_pages:
-                return [f"Already on last page ({session['page']}/{total_pages})."], "LAST PAGE", f"ℹ️ Already on last page (**{session['page']}/{total_pages}**)."
+                return [f"Already on last page ({session['page']}/{total_pages})."], "LAST PAGE", ""
             session["page"] += 1
         else:
             if session["page"] <= 1:
-                return [f"Already on first page (1/{total_pages})."], "FIRST PAGE", "ℹ️ Already on first page (**1**)."
+                return [f"Already on first page (1/{total_pages})."], "FIRST PAGE", ""
             session["page"] -= 1
         return _format_results_page(session, prefix)
 
-    if len(args) < 3:
-        lines = [
-            "MISSING SEARCH NAME",
-            "──────────────────────────────────────────",
-            f"Syntax: {prefix}suser <server_id | this | all> <name>",
-            f"Example: {prefix}suser all rayzien",
-            f"Example: {prefix}suser 123456789012345678 alice",
-        ]
-        return lines, "USER FINDER USAGE", f"Usage: `{prefix}suser <server_id | this | all> <name>`"
+    if sub in ("all", "this", "here", "current") or sub.isdigit():
+        if len(args) < 3:
+            lines = [
+                "MISSING SEARCH NAME",
+                "------------------------------------------",
+                f"Syntax: {prefix}suser [server_id | this | all] <name>",
+                f"Example: {prefix}suser rayzien",
+                f"Example: {prefix}suser 123456789012345678 alice",
+            ]
+            return lines, "USER FINDER USAGE", ""
+        scope = sub
+        query = " ".join(args[2:]).strip()
+    else:
+        scope = "all"
+        query = " ".join(args[1:]).strip()
 
-    scope = sub
-    query = " ".join(args[2:]).strip()
     if not query:
-        return [f"Usage: {prefix}suser <server_id | this | all> <name>"], "USER FINDER USAGE", f"Usage: `{prefix}suser <server_id | this | all> <name>`"
+        return [f"Usage: {prefix}suser [server_id | this | all] <name>"], "USER FINDER USAGE", ""
 
     # Case 1: Search ALL servers gently in background with serialized lock per token
     if scope == "all":
@@ -952,7 +948,7 @@ def handle_suser(ctx):
                         ctx.token, ctx.channel_id, ctx.bot,
                         "USER SEARCH FAILED",
                         [f"Could not list servers (HTTP {status}).", _trim(err, 50)],
-                        f"❌ Could not fetch your server list (HTTP {status}): `{err}`",
+                        "",
                     )
                     return
 
@@ -971,7 +967,7 @@ def handle_suser(ctx):
                         ctx.token, ctx.channel_id, ctx.bot,
                         "NO USERS FOUND",
                         [msg, f"Scanned: {scanned_n} server(s){extra}"],
-                        f"❌ {msg}{extra}",
+                        "",
                     )
                     return
 
@@ -988,10 +984,10 @@ def handle_suser(ctx):
         threading.Thread(target=_worker, daemon=True).start()
         ack_lines = [
             f"Scanning all servers gently for \"{_trim(query, 28)}\"...",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
             "Results will post here shortly.",
         ]
-        return ack_lines, "SEARCHING ALL SERVERS", f"🔎 Scanning all servers gently for **`{query}`**..."
+        return ack_lines, "SEARCHING ALL SERVERS", ""
 
     # Case 2: Current server shorthand
     if scope in ("this", "here", "current"):
@@ -999,7 +995,7 @@ def handle_suser(ctx):
             return (
                 ["Current channel is a DM, not a server.", f"Pass a server ID or use: {prefix}suser all {query}"],
                 "NOT IN A SERVER",
-                f"⚠️ This is a DM. Use `{prefix}suser <server_id> {query}` or `{prefix}suser all {query}`.",
+                "",
             )
         guild_id = str(ctx.guild_id)
     elif scope.isdigit():
@@ -1008,7 +1004,7 @@ def handle_suser(ctx):
         return (
             [f"Invalid server ID: '{scope}'", f"Use a numeric server ID, 'this', or 'all'."],
             "INVALID SERVER ID",
-            f"⚠️ Invalid server ID `{scope}`. Use a numeric server ID, `this`, or `all`.",
+            "",
         )
 
     try:
@@ -1038,14 +1034,14 @@ def handle_suser(ctx):
             return (
                 [f"Server ID: {guild_id}", f"Error: {reason}"],
                 "USER SEARCH FAILED",
-                f"❌ Could not search server `{guild_id}`: {reason}",
+                "",
             )
         results = _merge_matches([(guild_id, guild_name, members)], query)
     if not results:
         return (
             [f"Server: {_trim(guild_name, 34)} ({guild_id})", f"No users matching \"{_trim(query, 28)}\"."],
             "NO USERS FOUND",
-            f"❌ No users matching `{query}` found in `{guild_name}` (`{guild_id}`).",
+            "",
         )
 
     session = {

@@ -1,12 +1,13 @@
 """
-commands/history_command.py — Paginated Catch History Command with Interactive Buttons
+commands/history_command.py — Paginated Catch History Command (Pure ASCII)
 """
 import math
 from web_server import load_history
 
+
 def handle_history(bot, token, channel_id, args, state):
     """
-    Renders paginated catch history glass card with interactive button components.
+    Renders paginated catch history in clean ASCII format.
     Usage:
       .history      -> Page 1
       .history 2    -> Page 2
@@ -32,64 +33,24 @@ def handle_history(bot, token, channel_id, args, state):
 
     lines = [
         f"Total Records: {total_logs} | Page: {page}/{total_pages}",
-        "──────────────────────────────────────────"
+        "------------------------------------------",
     ]
 
     if not page_logs:
         lines.append("No catch records found in history database.")
     else:
         for idx, entry in enumerate(page_logs, start=start_idx + 1):
-            name = entry.get("name", "Unknown").upper()
-            rarity = entry.get("rarity", "COMMON").upper()
-            status = entry.get("status", "success").upper()
+            name = str(entry.get("name", "Unknown")).upper()
+            rarity = str(entry.get("rarity", "COMMON")).upper()
+            status = str(entry.get("status", "success")).upper()
             t_str = entry.get("time", "")
             details = entry.get("details", "")
             lvl_str = f"Lvl {details}" if details and str(details).isdigit() else "Lvl ?"
-            
             lines.append(f"{idx}. {name} ({rarity}, {lvl_str}) - {status} [{t_str}]")
 
-    lines.append("──────────────────────────────────────────")
-    lines.append(f"Nav: {prefix}history <page> (e.g. {prefix}history {min(total_pages, page+1)})")
-
-    # Interactive Button Components
-    prev_page = max(1, page - 1)
-    next_page = min(total_pages, page + 1)
-    
-    components = [
-        {
-            "type": 1,
-            "components": [
-                {
-                    "type": 2,
-                    "style": 2,
-                    "label": "◀ Prev",
-                    "custom_id": f"history_{prev_page}",
-                    "disabled": page == 1
-                },
-                {
-                    "type": 2,
-                    "style": 1,
-                    "label": f"Page {page}/{total_pages}",
-                    "custom_id": f"history_{page}"
-                },
-                {
-                    "type": 2,
-                    "style": 2,
-                    "label": "Next ▶",
-                    "custom_id": f"history_{next_page}",
-                    "disabled": page == total_pages
-                },
-                {
-                    "type": 2,
-                    "style": 3,
-                    "label": "Refresh 🔄",
-                    "custom_id": f"history_{page}"
-                }
-            ]
-        }
-    ]
+    lines.append("------------------------------------------")
+    lines.append(f"Nav: {prefix}history <page> (e.g. {prefix}history {min(total_pages, page + 1)})")
 
     card_title = f"CATCH HISTORY (PAGE {page}/{total_pages})"
-    text_msg = f"**[ CATCH HISTORY — PAGE {page}/{total_pages} ]**\nShowing records {start_idx+1}-{min(end_idx, total_logs)} of {total_logs}. Use buttons below or `{prefix}history <page>` to turn pages."
-
-    return lines, card_title, text_msg, components
+    text_msg = f"Records {start_idx + 1}-{min(end_idx, total_logs)} of {total_logs} | Next: `{prefix}history {min(total_pages, page + 1)}`"
+    return lines, card_title, text_msg

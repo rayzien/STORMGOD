@@ -1,14 +1,29 @@
+from collections.abc import Mapping
+import base64
+import json
 import os
 import tempfile
 import threading
+import time
 from dotenv import load_dotenv
 
 load_dotenv()
 
 PROJECT_NAME = os.getenv("PROJECT_NAME", "STORMGOD")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = None
 _CONFIG_LOCK = threading.RLock()
 _DISCUM_PATCHED = False
+
+DISCORD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+DEFAULT_DISCORD_BUILD_NUM = 365800
+
+
+def _config_path():
+    return str(CONFIG_FILE) if CONFIG_FILE else os.path.join(BASE_DIR, "config.txt")
 
 
 class _FallbackTypeDict(dict):
@@ -108,7 +123,7 @@ def _read_config_file(config_path):
 
 def read_config():
     with _CONFIG_LOCK:
-        config_path = os.path.join(BASE_DIR, "config.txt")
+        config_path = _config_path()
         try:
             config = _read_config_file(config_path)
         except Exception:
@@ -166,7 +181,7 @@ def write_config(config_dict):
         normalized_updates[clean_k] = clean_v
 
     with _CONFIG_LOCK:
-        config_path = os.path.join(BASE_DIR, "config.txt")
+        config_path = _config_path()
         try:
             current = _read_config_file(config_path)
         except Exception as e:
@@ -174,9 +189,10 @@ def write_config(config_dict):
             raise
         current.update(normalized_updates)
         tmp_path = None
+        target_dir = os.path.dirname(os.path.abspath(config_path)) or BASE_DIR
         try:
             with tempfile.NamedTemporaryFile(
-                dir=BASE_DIR,
+                dir=target_dir,
                 prefix=".config_",
                 suffix=".tmp",
                 mode="w",
@@ -214,6 +230,24 @@ def write_config(config_dict):
 
 self_info_cache = {}
 
+def _decode_token_user_id(token):
+    tok = normalize_token(token)
+    if not tok or "." not in tok:
+        return ""
+    part0 = tok.split(".", 1)[0].strip()
+    if not part0:
+        return ""
+    try:
+        padded = part0 + ("=" * (-len(part0) % 4))
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        uid = raw.decode("ascii")
+        if uid.isdigit() and len(uid) >= 14:
+            return uid
+    except Exception:
+        pass
+    return ""
+
+
 def get_self_info(token):
     token = normalize_token(token)
     if not token:
@@ -222,7 +256,7 @@ def get_self_info(token):
         return self_info_cache[token]
     try:
         import requests
-        headers = {"Authorization": token, "User-Agent": "Mozilla/5.0"}
+        headers = discord_api_headers(token)
         r = requests.get("https://discord.com/api/v9/users/@me", headers=headers, timeout=5)
         if r.status_code == 200:
             data = r.json()
@@ -231,11 +265,13 @@ def get_self_info(token):
                 "username": str(data.get('username', '')),
                 "global_name": str(data.get('global_name', '') or data.get('username', ''))
             }
-            self_info_cache[token] = info
-            return info
+            if info["id"]:
+                self_info_cache[token] = info
+                return info
     except Exception:
         pass
-    return {"id": "", "username": "", "global_name": ""}
+    fallback_id = _decode_token_user_id(token)
+    return {"id": fallback_id, "username": "", "global_name": ""}
 
 def get_self_id(token):
     return get_self_info(token).get("id", "")
@@ -315,37 +351,106 @@ def _chunk_discord_text(text, max_len=1950):
         chunks.append("".join(cur).rstrip("\n"))
     return [c for c in chunks if c]
 
-def discord_api_headers(token, content_type="application/json"):
+def _resolved_build_num():
+    raw_build = (os.getenv("DISCORD_BUILD_NUM") or "").strip()
+    return int(raw_build) if raw_build.isdigit() else DEFAULT_DISCORD_BUILD_NUM
+
+
+def build_super_properties(user_agent=None, build_num=None):
+    ua = str(user_agent or DISCORD_USER_AGENT)
+    bnum = int(build_num or _resolved_build_num())
+    payload = {
+        "os": "Windows",
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": ua,
+        "browser_version": "131.0.0",
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": bnum,
+        "client_event_source": None,
+    }
+    return base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+def discord_api_headers(token, content_type="application/json", bot=None):
+    bot_hdrs = getattr(getattr(bot, "s", None), "headers", None)
+    is_hdr_map = isinstance(bot_hdrs, Mapping)
+    ua = (bot_hdrs.get("User-Agent") if is_hdr_map else None) or DISCORD_USER_AGENT
+    super_props = (bot_hdrs.get("X-Super-Properties") if is_hdr_map else None) or build_super_properties(ua)
     hdr = {
         "Authorization": normalize_token(token),
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent": ua,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://discord.com",
+        "Referer": "https://discord.com/channels/@me",
+        "X-Discord-Locale": "en-US",
+        "X-Super-Properties": super_props,
     }
+    if is_hdr_map and bot_hdrs.get("X-Fingerprint"):
+        hdr["X-Fingerprint"] = bot_hdrs.get("X-Fingerprint")
     if content_type:
         hdr["Content-Type"] = content_type
     return hdr
 
 
-def send_text_message_with_id(token, channel_id, content="", bot=None, reply_to_message_id=None, guild_id=None, mention_replied_user=True):
-    """Sends a text message (optionally inline replying) and returns (ok: bool, message_id: str|None)."""
+def _discord_post_with_retry(url, headers, json_payload, timeout=10):
     import requests
+    r = requests.post(url, headers=headers, json=json_payload, timeout=timeout)
+    if getattr(r, "status_code", None) == 429:
+        retry_s = 1.0
+        try:
+            retry_s = min(5.0, max(0.05, float((r.json() or {}).get("retry_after", 1.0))))
+        except Exception:
+            retry_s = 1.0
+        time.sleep(retry_s)
+        r = requests.post(url, headers=headers, json=json_payload, timeout=timeout)
+    return r
+
+
+def _discord_patch_with_retry(url, headers, json_payload, timeout=10):
+    import requests
+    r = requests.patch(url, headers=headers, json=json_payload, timeout=timeout)
+    if getattr(r, "status_code", None) == 429:
+        retry_s = 1.0
+        try:
+            retry_s = min(5.0, max(0.05, float((r.json() or {}).get("retry_after", 1.0))))
+        except Exception:
+            retry_s = 1.0
+        time.sleep(retry_s)
+        r = requests.patch(url, headers=headers, json=json_payload, timeout=timeout)
+    return r
+
+
+def send_text_message_with_id(token, channel_id, content="", bot=None, reply_to_message_id=None, guild_id=None, mention_replied_user=True, header_bot=None):
+    """Sends a text message (optionally inline replying) and returns (ok: bool, message_id: str|None)."""
     token = normalize_token(token)
     chunks = _chunk_discord_text(content, max_len=1950)
     if not chunks:
         return False, None
 
-    headers = discord_api_headers(token)
+    headers = discord_api_headers(token, bot=header_bot or bot)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
     first_id = None
     all_ok = True
 
     for idx, chunk in enumerate(chunks):
         sent_ok = False
+        abort_auth = False
         msg_id = None
         if bot is not None and not reply_to_message_id:
             try:
                 resp = bot.sendMessage(channel_id, chunk)
                 status = getattr(resp, "status_code", None)
-                if status is None or status in (200, 201):
+                if status in (401, 403):
+                    abort_auth = True
+                elif status is None or status in (200, 201):
                     sent_ok = True
                     try:
                         j = resp.json() if hasattr(resp, "json") else {}
@@ -356,6 +461,10 @@ def send_text_message_with_id(token, channel_id, content="", bot=None, reply_to_
             except Exception:
                 sent_ok = False
 
+        if abort_auth:
+            all_ok = False
+            break
+
         if not sent_ok and token:
             payload = {"content": chunk}
             if reply_to_message_id and idx == 0:
@@ -365,7 +474,7 @@ def send_text_message_with_id(token, channel_id, content="", bot=None, reply_to_
                 payload["message_reference"] = ref
                 payload["allowed_mentions"] = {"replied_user": bool(mention_replied_user)}
             try:
-                r = requests.post(url, headers=headers, json=payload, timeout=10)
+                r = _discord_post_with_retry(url, headers, payload, timeout=10)
                 sent_ok = r.status_code in (200, 201)
                 if sent_ok:
                     try:
@@ -374,20 +483,26 @@ def send_text_message_with_id(token, channel_id, content="", bot=None, reply_to_
                             msg_id = str(j["id"])
                     except Exception:
                         pass
-            except Exception:
+                else:
+                    print(f"[{PROJECT_NAME}] Discord send failed ({r.status_code}) in ch:{channel_id}")
+                    if r.status_code in (401, 403):
+                        abort_auth = True
+            except Exception as e:
+                print(f"[{PROJECT_NAME}] Discord send exception in ch:{channel_id}: {e}")
                 sent_ok = False
 
         if idx == 0:
             first_id = msg_id
         if not sent_ok:
             all_ok = False
+        if abort_auth:
+            break
 
     return all_ok, first_id
 
 
-def edit_text_message(token, channel_id, message_id, content):
+def edit_text_message(token, channel_id, message_id, content, bot=None):
     """Edits an existing Discord message in place for real-time ASCII text animations."""
-    import requests
     tok = normalize_token(token)
     if not tok or not channel_id or not message_id:
         return False
@@ -395,10 +510,10 @@ def edit_text_message(token, channel_id, message_id, content):
     if not chunks:
         return False
     try:
-        r = requests.patch(
+        r = _discord_patch_with_retry(
             f"https://discord.com/api/v9/channels/{channel_id}/messages/{message_id}",
-            headers=discord_api_headers(tok),
-            json={"content": chunks[0]},
+            discord_api_headers(tok, bot=bot),
+            {"content": chunks[0]},
             timeout=10,
         )
         return r.status_code in (200, 201)
@@ -426,7 +541,7 @@ def send_image_to_discord(token, channel_id, file_path, content="", components=N
     import requests, json, threading, time
     token = normalize_token(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
-    headers = {"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    headers = discord_api_headers(token, content_type=None)
     allow_components = bool(components) and token.startswith("Bot ")
     try:
         with open(file_path, "rb") as f:
@@ -466,10 +581,7 @@ def send_file_to_discord(token, channel_id, file_path, content="", filename=None
     import requests, mimetypes
     token = normalize_token(token)
     url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
-    headers = {
-        "Authorization": token,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    }
+    headers = discord_api_headers(token, content_type=None)
     upload_name = filename or os.path.basename(file_path)
     mime_type = mimetypes.guess_type(upload_name)[0] or "application/octet-stream"
     try:
@@ -499,11 +611,7 @@ def send_voice_message_to_discord(token, channel_id, ogg_path, duration_secs, wa
         return {"ok": False, "status_code": 0, "message": {}, "error": "Voice OGG file missing."}
 
     file_size = os.path.getsize(ogg_path)
-    headers = {
-        "Authorization": tok,
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    }
+    headers = discord_api_headers(tok)
     try:
         # Step 1: Request upload slot
         r1 = requests.post(

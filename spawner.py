@@ -1,7 +1,7 @@
 import os
 import time
 import random
-from utils import read_config
+from utils import read_config, send_text_to_discord, write_config
 from web_server import add_log
 
 # SIGNATURE: DEPLOYED_BY_RAYZIEN_SPECIALIZED_SPAWNER_8F3B92
@@ -81,18 +81,33 @@ def run_spammer(bot, token, stop_event=None):
                     if stop_event and stop_event.is_set():
                         break
                     try:
-                        bot.sendMessage(chan_id, msg_content)
-                        sent_count += 1
-                        
-                        try:
-                            from utils import write_config
-                            write_config({"spam_sent_count": str(sent_count)})
-                        except Exception: pass
-                        
-                        limit_str = "∞" if (spam_infinity or max_count == 0) else f"{max_count}"
-                        log_msg = f"[{PROJECT_NAME}] [SPAWNER] Sent msg #{sent_count} ({limit_str}): {msg_content[:35]}"
-                        print(f"\033[95m{log_msg}\033[0m")
-                        add_log(log_msg)
+                        sent_ok = False
+                        abort_rest = False
+                        if bot is not None:
+                            try:
+                                resp = bot.sendMessage(chan_id, msg_content)
+                                st = getattr(resp, "status_code", None)
+                                if st in (401, 403):
+                                    abort_rest = True
+                                elif st is None or st in (200, 201):
+                                    sent_ok = True
+                            except Exception:
+                                sent_ok = False
+                        if not sent_ok and not abort_rest:
+                            sent_ok = bool(send_text_to_discord(token, chan_id, msg_content))
+
+                        if sent_ok:
+                            sent_count += 1
+                            try:
+                                write_config({"spam_sent_count": str(sent_count)})
+                            except Exception:
+                                pass
+                            limit_str = "INF" if (spam_infinity or max_count == 0) else f"{max_count}"
+                            log_msg = f"[{PROJECT_NAME}] [SPAWNER] Sent msg #{sent_count} ({limit_str}): {msg_content[:35]}"
+                            print(f"\033[95m{log_msg}\033[0m")
+                            add_log(log_msg)
+                        else:
+                            print(f"\033[91m[{PROJECT_NAME}] [SPAWNER] Failed sending to channel {chan_id}\033[0m")
                     except Exception as send_err:
                         print(f"\033[91m[{PROJECT_NAME}] [SPAWNER] Dispatch error to channel {chan_id}: {send_err}\033[0m")
                 

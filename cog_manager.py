@@ -375,7 +375,7 @@ def setup(registry):
                 f"Command: {ctx.prefix}{cmd}",
                 f"Error: {err[:52]}",
             ]
-            return True, (lines, "COG ERROR", f"❌ Error in cog `{entry.cog_name}` (`{ctx.prefix}{cmd}`): `{err}`")
+            return True, (lines, "COG ERROR", f"[ERR] Error in cog `{entry.cog_name}` (`{ctx.prefix}{cmd}`): `{err}`")
 
     def emit_hook(self, event_name: str, *args, **kwargs):
         self.bootstrap()
@@ -498,7 +498,7 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
     if sub in ("help", "guide"):
         lines = [
             "PLUG-AND-PLAY COG MANAGER",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
             f"  {prefix}cog list              - Show all cogs & status",
             f"  {prefix}cog info <name>       - Inspect cog details",
             f"  {prefix}cog load <name>       - Load a cog live",
@@ -507,19 +507,10 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
             f"  {prefix}cog enable <name>     - Enable & persist",
             f"  {prefix}cog disable <name>    - Disable & persist",
             f"  {prefix}cog create <name>     - Scaffold new cog",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
             "Drop any .py cog into cogs/ and run .cog reload all",
         ]
-        text_msg = (
-            f"🧩 **[ PLUG-AND-PLAY COG MANAGER ]**\n"
-            f"• `{prefix}cog list` — Show all discovered cogs\n"
-            f"• `{prefix}cog info <name>` — View commands, hooks, author & errors\n"
-            f"• `{prefix}cog load <name>` / `{prefix}cog unload <name>`\n"
-            f"• `{prefix}cog reload [name|all]` — Hot-reload without restarting\n"
-            f"• `{prefix}cog enable <name>` / `{prefix}cog disable <name>` (persistent)\n"
-            f"• `{prefix}cog create <name>` — Generate a new cog template in `cogs/`"
-        )
-        return lines, "COG MANAGER GUIDE", text_msg
+        return lines, "COG MANAGER GUIDE", ""
 
     if sub in ("list", "ls", "status"):
         statuses = mgr.list_status()
@@ -532,9 +523,9 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
 
         lines = [
             f"Discovered Cogs: {len(statuses)} | Dir: cogs/",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
         ]
-        text_lines = [f"🧩 **[ STORM GOD COGS ({len(statuses)}) ]**\n"]
+        text_lines = [f"[STORM GOD COGS ({len(statuses)})]"]
         for c in statuses:
             cmd_preview = ", ".join(f"{prefix}{x}" for x in c["commands"][:4]) or "-"
             if len(c["commands"]) > 4:
@@ -543,14 +534,13 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
             lines.append(f"           Cmds: {cmd_preview}")
             if c["error"]:
                 lines.append(f"           Err: {c['error'][:44]}")
-            badge = "🟢" if c["status"] == "LOADED" else ("🟡" if c["status"] == "DISABLED" else "🔴")
-            text_lines.append(f"{badge} **`{c['name']}`** (`{c['status']}` v{c['version']}) — {cmd_preview}")
+            badge = "[OK]" if c["status"] == "LOADED" else ("[OFF]" if c["status"] == "DISABLED" else "[ERR]")
+            text_lines.append(f"{badge} `{c['name']}` ({c['status']} v{c['version']}) - {cmd_preview}")
             if c["error"]:
-                text_lines.append(f"   ↳ Error: `{c['error']}`")
+                text_lines.append(f"   -> Error: `{c['error']}`")
 
-        lines.append("──────────────────────────────────────────")
+        lines.append("------------------------------------------")
         lines.append(f"Manage: {prefix}cog reload all | {prefix}cog create <name>")
-        text_lines.append(f"\nUse `{prefix}cog info <name>` or `{prefix}cog help`.")
         return lines, "COG MANAGER", "\n".join(text_lines)
 
     if sub == "info":
@@ -559,11 +549,11 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
         target = args[2].lower()
         found = next((c for c in mgr.list_status() if c["name"] == target), None)
         if not found:
-            return [f"Cog '{target}' not found in cogs/."], "COG NOT FOUND", f"❌ Cog `{target}` not found."
+            return [f"Cog '{target}' not found in cogs/."], "COG NOT FOUND", f"[ERR] Cog `{target}` not found."
         lines = [
             f"Name: {found['name']} | Status: {found['status']}",
             f"Version: {found['version']} | Author: {found['author']}",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
             f"Desc: {found['description'][:46] or '-'}",
             f"Commands: {', '.join(prefix + x for x in found['commands']) or '-'}",
             f"Aliases: {', '.join(prefix + x for x in found['aliases']) or '-'}",
@@ -571,17 +561,7 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
         ]
         if found["error"]:
             lines.append(f"Error: {found['error'][:48]}")
-        text_msg = (
-            f"🧩 **Cog: `{found['name']}`** (`{found['status']}`)\n"
-            f"• **Version:** `{found['version']}` | **Author:** `{found['author']}`\n"
-            f"• **Description:** {found['description'] or '-'}\n"
-            f"• **Commands:** {', '.join(f'`{prefix}{x}`' for x in found['commands']) or '-'}\n"
-            f"• **Aliases:** {', '.join(f'`{prefix}{x}`' for x in found['aliases']) or '-'}\n"
-            f"• **Hooks:** {', '.join(f'`{x}`' for x in found['hooks']) or '-'}"
-        )
-        if found["error"]:
-            text_msg += f"\n• **Error:** `{found['error']}`"
-        return lines, f"COG INFO: {found['name'].upper()}", text_msg
+        return lines, f"COG INFO: {found['name'].upper()}", ""
 
     if sub == "reload":
         target = args[2].lower() if len(args) > 2 else "all"
@@ -589,23 +569,16 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
             ok_list, failed, skipped = mgr.reload_all()
             lines = [
                 "RELOAD ALL COGS",
-                "──────────────────────────────────────────",
+                "------------------------------------------",
                 f"Loaded: {len(ok_list)} ({', '.join(ok_list) or 'none'})",
                 f"Skipped (disabled): {len(skipped)} ({', '.join(skipped) or 'none'})",
                 f"Failed: {len(failed)}",
             ]
             for nm, err in failed[:4]:
                 lines.append(f"  ! {nm}: {err[:42]}")
-            text_msg = (
-                f"🔄 **Reloaded cogs:** `{len(ok_list)}` loaded, `{len(skipped)}` disabled, `{len(failed)}` failed."
-            )
-            if ok_list:
-                text_msg += f"\n• Loaded: {', '.join(f'`{x}`' for x in ok_list)}"
-            if failed:
-                text_msg += "\n• Failed: " + "; ".join(f"`{nm}` ({err})" for nm, err in failed)
-            return lines, "COGS RELOADED", text_msg
+            return lines, "COGS RELOADED", ""
         ok, msg = mgr.reload_cog(target)
-        return [msg], "COG RELOADED" if ok else "COG RELOAD FAILED", f"{'🔄' if ok else '❌'} {msg}"
+        return [msg], "COG RELOADED" if ok else "COG RELOAD FAILED", msg
 
     if sub in ("load", "unload", "enable", "disable", "create"):
         if len(args) < 3:
@@ -621,11 +594,10 @@ def handle_cog_command(bot, token, channel_id, args, state, author_id):
             ok, msg = mgr.disable_cog(target)
         else:
             ok, msg = mgr.create_cog_template(target)
-        icon = "✅" if ok else "❌"
-        return [msg], f"COG {sub.upper()}" if ok else f"COG {sub.upper()} FAILED", f"{icon} {msg}"
+        return [msg], f"COG {sub.upper()}" if ok else f"COG {sub.upper()} FAILED", ""
 
     return (
         [f"Unknown subcommand '{sub}'.", f"Run {prefix}cog help for usage."],
         "COG MANAGER",
-        f"⚠️ Unknown subcommand `{sub}`. Try `{prefix}cog help`.",
+        f"Unknown subcommand `{sub}`. Try `{prefix}cog help`.",
     )

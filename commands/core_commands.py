@@ -131,15 +131,34 @@ def handle_mode(bot, token, channel_id, state, args, update_state_func):
 
 
 def handle_say(bot, token, channel_id, content, prefix, args):
-    if len(args) > 1:
-        msg_to_send = content[len(prefix) + 4:].strip()
+    import re
+    import utils
+
+    if len(args) > 1 or ("\n" in (content or "") and len((content or "").strip()) > len(prefix or ".") + 3):
+        cmd_word = re.escape(args[0]) if args else "say"
+        pref_esc = re.escape(prefix or "")
+        msg_to_send = re.sub(rf"^\s*{pref_esc}{cmd_word}[ \t]*", "", content or "", count=1)
+        if msg_to_send.startswith("\r\n"):
+            msg_to_send = msg_to_send[2:]
+        elif msg_to_send.startswith("\n"):
+            msg_to_send = msg_to_send[1:]
+        msg_to_send = msg_to_send.rstrip()
         if msg_to_send:
-            try:
-                bot.sendMessage(channel_id, msg_to_send)
+            sent_via_bot = False
+            if bot is not None:
+                try:
+                    resp = bot.sendMessage(channel_id, msg_to_send)
+                    st = getattr(resp, "status_code", None)
+                    if st is None or st in (200, 201):
+                        sent_via_bot = True
+                except Exception:
+                    sent_via_bot = False
+            if sent_via_bot:
                 return None, None, None
-            except Exception as e:
-                return [f"Error: {e}"], "Send Error", f"Failed to send message: `{e}`"
-    return ["Usage: .say [text]"], "Usage Error", f"Usage: `{prefix}say [text]`"
+            if utils.send_text_to_discord(token, channel_id, msg_to_send):
+                return None, None, None
+            return ["Failed to send message via bot or REST."], "Send Error", ""
+    return [f"Usage: {prefix}say [text]"], "Usage Error", f"Usage: `{prefix}say [text]`"
 
 def handle_cid(bot, token, channel_id):
     lines = [

@@ -255,11 +255,18 @@ def handle_autoreply(bot, token, channel_id, args, state, update_state_func):
 
     if subcmd == "add":
         full_text = " ".join(args[2:]).strip()
-        if "=" not in full_text:
-            lines = ["INVALID SYNTAX", "------------------------------------------", f"Syntax: {prefix}trigger add <kw> = <response>"]
+        sep_hit = None
+        best_pos = -1
+        for sep in ("=>", "->", "=", "|"):
+            pos = full_text.find(sep)
+            if pos != -1 and (best_pos == -1 or pos < best_pos):
+                best_pos = pos
+                sep_hit = sep
+        if not sep_hit:
+            lines = ["INVALID SYNTAX", "------------------------------------------", f"Syntax: {prefix}trigger add <kw> = <response> (or -> / => / |)"]
             return lines, "SYNTAX ERROR", ""
 
-        trigger, response = [part.strip() for part in full_text.split("=", 1)]
+        trigger, response = [part.strip() for part in full_text.split(sep_hit, 1)]
         if not trigger or not response:
             lines = ["INVALID ENTRY", "------------------------------------------", "Trigger and response cannot be empty."]
             return lines, "ENTRY ERROR", ""

@@ -604,3 +604,20 @@ def clear_liked_media():
     except Exception:
         pass
     return False, 0
+
+
+def ping_health():
+    """Lightweight heartbeat query to prevent Supabase free-tier project pause."""
+    url, key = _get_credentials()
+    if not (url and key):
+        return False
+    try:
+        r = requests.get(
+            f"{url}/rest/v1/{TABLE_CONFIG}",
+            headers=_headers(key),
+            params={"select": "key", "limit": "1"},
+            timeout=_TIMEOUT,
+        )
+        return r.status_code == 200
+    except Exception:
+        return False

@@ -1,275 +1,265 @@
 """
-commands/emoji_commands.py — Emoji Manager for STORM GOD (No-Nitro Emoji Support)
-Type an emoji name and it sends the emoji as an image URL — works without Nitro.
+commands/emoji_commands.py — Nitro-Free Custom Emoji Manager for STORM GOD (Per-Token Isolated)
 """
+import hashlib
+import math
+import threading
+import time
 import requests
 
-# In-memory emoji cache: guild_id -> [{name, id, animated, url}]
-EMOJI_CACHE = {}
+from utils import discord_api_headers, normalize_token
+import utils
+
+EMOJI_CACHE = {}  # tok_hash -> {guild_id: [emoji_dict, ...]}
+_EMOJI_META = {}  # tok_hash -> {"ts": float, "guild_names": {gid: name}}
+_EMOJI_LOCK = threading.RLock()
+_CACHE_TTL = 180.0
+
+
+def _tok_cache_key(token):
+    norm = normalize_token(token or "")
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16] if norm else "_anon"
+
 
 def _fetch_guild_emojis(token, guild_id):
-    """Fetch all custom emojis from a guild via Discord API."""
-    headers = {"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    headers = discord_api_headers(token)
     try:
-        r = requests.get(f"https://discord.com/api/v9/guilds/{guild_id}/emojis", headers=headers, timeout=10)
+        r = requests.get(
+            f"https://discord.com/api/v9/guilds/{guild_id}/emojis",
+            headers=headers,
+            timeout=10,
+        )
         if r.status_code == 200:
-            emojis = []
-            for e in r.json():
-                ext = "gif" if e.get("animated") else "png"
-                emojis.append({
-                    "name": e.get("name", ""),
-                    "id": e.get("id", ""),
-                    "animated": e.get("animated", False),
-                    "url": f"https://cdn.discordapp.com/emojis/{e.get('id')}.{ext}?size=96",
-                    "guild_id": guild_id
-                })
-            return emojis
+            emojis = r.json()
+            result = []
+            for e in emojis or []:
+                eid = e.get("id", "")
+                ename = e.get("name", "")
+                if not eid or not ename:
+                    continue
+                animated = e.get("animated", False)
+                ext = "gif" if animated else "png"
+                url = f"https://cdn.discordapp.com/emojis/{eid}.{ext}?size=128"
+                result.append({"id": eid, "name": ename, "animated": animated, "url": url})
+            return result
     except Exception:
         pass
     return []
 
+
 def _get_user_guilds(token):
-    """Fetch all guilds the user is in."""
-    headers = {"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    headers = discord_api_headers(token)
     try:
         r = requests.get("https://discord.com/api/v9/users/@me/guilds", headers=headers, timeout=10)
         if r.status_code == 200:
-            return r.json()
+            return r.json() or []
     except Exception:
         pass
     return []
 
-def _build_full_cache(token):
-    """Build/refresh the full emoji cache across all guilds."""
-    global EMOJI_CACHE
+
+def _build_full_cache(token, force_refresh=False):
+    tok_k = _tok_cache_key(token)
+    now = time.time()
+    with _EMOJI_LOCK:
+        existing = EMOJI_CACHE.get(tok_k)
+        meta = _EMOJI_META.get(tok_k) or {}
+        if existing and not force_refresh and (now - float(meta.get("ts") or 0.0)) < _CACHE_TTL:
+            return {gid: list(items) for gid, items in existing.items()}
+
     guilds = _get_user_guilds(token)
+    if not guilds:
+        with _EMOJI_LOCK:
+            existing = EMOJI_CACHE.get(tok_k)
+            if existing:
+                return {gid: list(items) for gid, items in existing.items()}
+        return {}
+    new_map = {}
     for g in guilds:
-        gid = g.get("id")
-        if gid and gid not in EMOJI_CACHE:
-            EMOJI_CACHE[gid] = _fetch_guild_emojis(token, gid)
+        gid = g.get("id", "")
+        if gid:
+            new_map[gid] = _fetch_guild_emojis(token, gid)
+
+    with _EMOJI_LOCK:
+        EMOJI_CACHE[tok_k] = new_map
+        _EMOJI_META[tok_k] = {"ts": time.time()}
+        return {gid: list(items) for gid, items in new_map.items()}
+
 
 def _search_all_emojis(token, query):
-    """Search for an emoji by name across all cached guilds."""
-    _build_full_cache(token)
-    query_lower = query.lower()
-    
-    # Exact match first
-    for gid, emojis in EMOJI_CACHE.items():
+    tok_k = _tok_cache_key(token)
+    with _EMOJI_LOCK:
+        bucket = EMOJI_CACHE.get(tok_k) or {}
+    if not bucket:
+        bucket = _build_full_cache(token)
+
+    q = (query or "").lower().strip()
+    exact = []
+    partial = []
+    for emojis in bucket.values():
         for e in emojis:
-            if e["name"].lower() == query_lower:
-                return e
-    
-    # Partial match
-    for gid, emojis in EMOJI_CACHE.items():
-        for e in emojis:
-            if query_lower in e["name"].lower():
-                return e
-    
-    return None
+            if e["name"].lower() == q:
+                exact.append(e)
+            elif q in e["name"].lower():
+                partial.append(e)
+    return exact + partial
+
+
+def _send_emoji_url(bot, token, channel_id, url):
+    if bot is not None:
+        try:
+            resp = bot.sendMessage(channel_id, url)
+            st = getattr(resp, "status_code", None)
+            if st is None or st in (200, 201):
+                return True
+        except Exception:
+            pass
+    return bool(utils.send_text_to_discord(token, channel_id, url))
 
 
 def handle_emoji_send(bot, token, channel_id, args, guild_id=None):
     """
-    .e <emoji_name> or .e <number> — Find and send a custom emoji as image URL (no Nitro needed).
+    Usage:
+      .e <emoji_name>      -> Sends emoji image URL
+      .e <number>          -> Sends emoji # from current server
     """
     if len(args) < 2:
         lines = [
-            "EMOJI MANAGER",
-            "──────────────────────────────────────────",
-            "Syntax: .e <emoji_name> OR .e <number>",
-            "Example: .e pepe | .e 5",
-            "Lists: .efind (current server) | .elist | .esearch <query>"
+            "EMOJI MANAGER (NO NITRO NEEDED)",
+            "------------------------------------------",
+            "Syntax:",
+            "  .e <name>     -> Send emoji by name",
+            "  .e <number>   -> Send server emoji by #",
+            "  .efind [num]  -> List server emojis",
+            "  .elist [page] -> Browse all emojis",
+            "  .esearch <q>  -> Search across servers",
         ]
-        return lines, "EMOJI USAGE", "Usage: `.e <emoji_name>` or `.e <number>` — Send any custom emoji without Nitro."
+        return lines, "EMOJI USAGE", ""
 
     query = " ".join(args[1:]).strip()
-    
-    # Check if user passed a number for the current server
-    if query.isdigit() and guild_id:
-        idx = int(query)
-        if guild_id not in EMOJI_CACHE:
-            EMOJI_CACHE[guild_id] = _fetch_guild_emojis(token, guild_id)
-        
-        emojis = EMOJI_CACHE.get(guild_id, [])
-        if 1 <= idx <= len(emojis):
-            emoji = emojis[idx - 1]
-            try:
-                bot.sendMessage(channel_id, emoji["url"])
-            except Exception:
-                pass
-            return None, None, None
+    tok_k = _tok_cache_key(token)
 
-    emoji = _search_all_emojis(token, query)
-    
-    if emoji:
-        try:
-            bot.sendMessage(channel_id, emoji["url"])
-        except Exception:
-            pass
+    if query.isdigit() and guild_id:
+        idx = int(query) - 1
+        with _EMOJI_LOCK:
+            bucket = EMOJI_CACHE.setdefault(tok_k, {})
+            emojis = bucket.get(guild_id)
+        if emojis is None:
+            emojis = _fetch_guild_emojis(token, guild_id)
+            with _EMOJI_LOCK:
+                EMOJI_CACHE.setdefault(tok_k, {})[guild_id] = emojis
+
+        if 0 <= idx < len(emojis):
+            emoji = emojis[idx]
+            if _send_emoji_url(bot, token, channel_id, emoji["url"]):
+                return None, None, None
+            return ["Failed to deliver emoji URL to Discord."], "EMOJI SEND FAILED", ""
+        return [f"Emoji #{query} not found (Server has {len(emojis)} emojis)."], "NOT FOUND", ""
+
+    matches = _search_all_emojis(token, query)
+    if not matches:
+        matches = _build_full_cache(token, force_refresh=True) and _search_all_emojis(token, query)
+
+    if not matches:
+        return [f"No custom emoji matching '{query}' found across your servers."], "EMOJI NOT FOUND", ""
+
+    emoji = matches[0]
+    if _send_emoji_url(bot, token, channel_id, emoji["url"]):
         return None, None, None
-    else:
-        lines = [
-            "EMOJI NOT FOUND",
-            "──────────────────────────────────────────",
-            f"No emoji matching: '{query}'",
-            "Try .efind to see server emojis, .esearch <name> or .elist"
-        ]
-        return lines, "EMOJI NOT FOUND", f"No emoji matching `{query}` found. Try `.efind` for current server list."
+    return [f"Failed to send emoji :{emoji['name']}: URL."], "EMOJI SEND FAILED", ""
+
 
 def handle_emoji_find(bot, token, channel_id, args, guild_id):
-    """
-    .efind [number] — Show emojis from current server, depicted with indices, or send by index.
-    """
+    """Usage: .efind [number]"""
     if not guild_id:
-        return ["ERROR", "──────────────────────────────────────────", "You can only use .efind in a server."], "ERROR", "You must be in a server to use this command."
+        return ["No server context (DMs have no custom server emojis)."], "ERROR", ""
 
-    if guild_id not in EMOJI_CACHE:
-        EMOJI_CACHE[guild_id] = _fetch_guild_emojis(token, guild_id)
-    
-    emojis = EMOJI_CACHE.get(guild_id, [])
-    
+    tok_k = _tok_cache_key(token)
+    with _EMOJI_LOCK:
+        emojis = (EMOJI_CACHE.get(tok_k) or {}).get(guild_id)
+    if emojis is None or (len(args) > 1 and args[1].lower() == "refresh"):
+        emojis = _fetch_guild_emojis(token, guild_id)
+        with _EMOJI_LOCK:
+            EMOJI_CACHE.setdefault(tok_k, {})[guild_id] = emojis
+
     if not emojis:
-        return ["NO EMOJIS", "──────────────────────────────────────────", "This server has no custom emojis."], "NO EMOJIS", "This server has no custom emojis."
+        return ["This server has 0 custom emojis."], "NO EMOJIS", ""
 
-    # If the user passed a number, act like .e <number>
     if len(args) > 1 and args[1].isdigit():
-        return handle_emoji_send(bot, token, channel_id, args, guild_id)
-        
-    lines = [
-        f"SERVER EMOJIS  —  Total: {len(emojis)}",
-        "══════════════════════════════════════════",
-    ]
-    
-    text_parts = [f"**[ CURRENT SERVER EMOJIS — {len(emojis)} total ]**\n"]
-    
-    # We list them all, maybe grouped if there are many, but Discord limits to 50 normal + 50 animated, max 100-250 usually.
-    # Text output will fit in a single embed easily if formatted well.
-    for i, e in enumerate(emojis, start=1):
-        anim_tag = " [GIF]" if e["animated"] else ""
-        lines.append(f"  {i}. :{e['name']}:{anim_tag}")
-        text_parts.append(f"`{i}.` **:{e['name']}:**{anim_tag}")
-    
-    lines.append("──────────────────────────────────────────")
-    lines.append("Usage: .e <number> or .efind <number> to send")
-    text_parts.append("\n*Usage: `.e <number>` or `.efind <number>` to send an emoji!*")
-    
-    # If the text is too long for one embed field, it will get truncated, but for 50-100 emojis it's usually fine.
-    # If it's over 4000 chars, it might error, so we truncate just in case.
-    full_text = "\n".join(text_parts)
-    if len(full_text) > 4000:
-        full_text = full_text[:3900] + "\n... (List truncated. Search by name instead!)"
-        
-    return lines, "SERVER EMOJIS", full_text
+        idx = int(args[1]) - 1
+        if 0 <= idx < len(emojis):
+            emoji = emojis[idx]
+            if _send_emoji_url(bot, token, channel_id, emoji["url"]):
+                return None, None, None
+            return ["Failed to send selected emoji."], "EMOJI SEND FAILED", ""
+        return [f"Invalid #! Choose 1-{len(emojis)}."], "OUT OF RANGE", ""
+
+    lines = [f"Server Emojis: {len(emojis)}", "------------------------------------------"]
+    for i, e in enumerate(emojis[:30], 1):
+        anim = "[GIF]" if e["animated"] else "[IMG]"
+        lines.append(f"{i:>2}. :{e['name']}: {anim}")
+    if len(emojis) > 30:
+        lines.append(f"... +{len(emojis) - 30} more (use .esearch <name>)")
+    lines.append("------------------------------------------")
+    lines.append("Send: .e <number> or .efind <number>")
+    return lines, f"SERVER EMOJIS ({len(emojis)})", ""
 
 
 def handle_emoji_list(bot, token, channel_id, args):
-    """
-    .elist [page] — List all available custom emojis across all joined servers.
-    """
-    _build_full_cache(token)
-    
-    all_emojis = []
-    guild_names = {}
-    
-    # Get guild names
-    guilds = _get_user_guilds(token)
-    for g in guilds:
-        guild_names[g.get("id")] = g.get("name", "Unknown")
-    
-    for gid, emojis in EMOJI_CACHE.items():
-        for e in emojis:
-            e["server_name"] = guild_names.get(gid, "Unknown")
-            all_emojis.append(e)
-    
-    if not all_emojis:
-        lines = [
-            "NO CUSTOM EMOJIS FOUND",
-            "──────────────────────────────────────────",
-            "No custom emojis available across your servers."
-        ]
-        return lines, "NO EMOJIS", "No custom emojis found across any of your joined servers."
+    """Usage: .elist [page | refresh]"""
+    force_ref = len(args) > 1 and args[1].lower() == "refresh"
+    bucket = _build_full_cache(token, force_refresh=force_ref)
 
-    # Pagination
+    all_emojis = []
+    for gid, emojis in bucket.items():
+        for e in emojis:
+            all_emojis.append((gid, e))
+
+    if not all_emojis:
+        return ["No custom emojis found across any of your servers."], "NO EMOJIS", ""
+
+    per_page = 12
+    total_pages = max(1, math.ceil(len(all_emojis) / per_page))
     page = 1
     if len(args) > 1 and args[1].isdigit():
-        page = max(1, int(args[1]))
-    
-    per_page = 15
-    total_pages = max(1, (len(all_emojis) + per_page - 1) // per_page)
-    page = min(page, total_pages)
+        page = max(1, min(int(args[1]), total_pages))
+
     start = (page - 1) * per_page
-    end = start + per_page
-    page_emojis = all_emojis[start:end]
-    
+    chunk = all_emojis[start:start + per_page]
+
     lines = [
-        f"EMOJI LIBRARY  —  PAGE {page}/{total_pages}",
-        f"Total: {len(all_emojis)} emojis across {len(EMOJI_CACHE)} servers",
-        "══════════════════════════════════════════",
+        f"Total: {len(all_emojis)} emojis across {len(bucket)} servers",
+        f"Page {page}/{total_pages}",
+        "------------------------------------------",
     ]
-    
-    text_parts = [f"**[ EMOJI LIBRARY — Page {page}/{total_pages} ]**\n"]
-    
-    for i, e in enumerate(page_emojis, start + 1):
-        anim_tag = " [GIF]" if e["animated"] else ""
-        lines.append(f"  {i}. :{e['name']}:{anim_tag} — {e.get('server_name', '?')}")
-        text_parts.append(f"`{i}.` **:{e['name']}:**{anim_tag} — *{e.get('server_name', '?')}*")
-    
-    lines.append("──────────────────────────────────────────")
-    lines.append(f"Page {page}/{total_pages} | .elist {page+1} for next")
-    text_parts.append(f"\nPage {page}/{total_pages} | `.elist {page+1}` for next | `.e <name>` to send")
-    
-    return lines, "EMOJI LIBRARY", "\n".join(text_parts)
+    for i, (gid, e) in enumerate(chunk, start=start + 1):
+        anim = "[GIF]" if e["animated"] else "[PNG]"
+        lines.append(f"{i:>3}. :{e['name']}: {anim}")
+    lines.append("------------------------------------------")
+    lines.append(f"Send: .e <name> | Next: .elist {min(total_pages, page + 1)}")
+    return lines, f"ALL EMOJIS (PAGE {page}/{total_pages})", ""
 
 
 def handle_emoji_search(bot, token, channel_id, args):
-    """
-    .esearch <query> — Fuzzy search for emojis by name fragment.
-    """
+    """Usage: .esearch <query>"""
     if len(args) < 2:
-        lines = [
-            "EMOJI SEARCH USAGE",
-            "──────────────────────────────────────────",
-            "Syntax: .esearch <partial_name>",
-            "Example: .esearch pep"
-        ]
-        return lines, "SEARCH USAGE", "Usage: `.esearch <partial_name>` — Search for emojis by name."
+        return ["Usage: .esearch <query>"], "EMOJI SEARCH", ""
 
-    query = " ".join(args[1:]).strip().lower()
-    _build_full_cache(token)
-    
-    # Get guild names
-    guilds = _get_user_guilds(token)
-    guild_names = {g.get("id"): g.get("name", "Unknown") for g in guilds}
-    
-    results = []
-    for gid, emojis in EMOJI_CACHE.items():
-        for e in emojis:
-            if query in e["name"].lower():
-                e["server_name"] = guild_names.get(gid, "Unknown")
-                results.append(e)
-    
-    if not results:
-        lines = [
-            "NO RESULTS",
-            "──────────────────────────────────────────",
-            f"No emojis matching: '{query}'",
-        ]
-        return lines, "SEARCH EMPTY", f"No emojis matching `{query}` found."
-    
-    lines = [
-        f"EMOJI SEARCH: '{query}'  ({len(results)} results)",
-        "══════════════════════════════════════════",
-    ]
-    text_parts = [f"**[ EMOJI SEARCH: '{query}' — {len(results)} results ]**\n"]
-    
-    for i, e in enumerate(results[:15], 1):
-        anim_tag = " [GIF]" if e["animated"] else ""
-        lines.append(f"  {i}. :{e['name']}:{anim_tag} — {e.get('server_name', '?')}")
-        text_parts.append(f"`{i}.` **:{e['name']}:**{anim_tag} — *{e.get('server_name', '?')}*")
-    
-    if len(results) > 15:
-        lines.append(f"  ... +{len(results) - 15} more results")
-    
-    text_parts.append(f"\nUse `.e <name>` to send any emoji.")
-    
-    return lines, "EMOJI SEARCH", "\n".join(text_parts)
+    query = " ".join(args[1:]).strip()
+    matches = _search_all_emojis(token, query)
+    if not matches:
+        _build_full_cache(token, force_refresh=True)
+        matches = _search_all_emojis(token, query)
+
+    if not matches:
+        return [f"No emojis matching '{query}' found."], "SEARCH EMPTY", ""
+
+    lines = [f"Matches for '{query}': {len(matches)}", "------------------------------------------"]
+    for i, e in enumerate(matches[:15], 1):
+        anim = "[GIF]" if e["animated"] else "[IMG]"
+        lines.append(f"{i:>2}. :{e['name']}: {anim}")
+    if len(matches) > 15:
+        lines.append(f"... and {len(matches) - 15} more.")
+    lines.append("------------------------------------------")
+    lines.append("Send any: .e <emoji_name>")
+    return lines, f"EMOJI SEARCH: {query[:24].upper()}", ""

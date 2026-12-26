@@ -8,6 +8,8 @@ from .help_command import get_help_manifest, handle_unknown_command
 from .core_commands import (
     handle_ping, handle_status, handle_prefix, handle_mode, handle_say, handle_cid, handle_uid
 )
+from .awake_command import handle_awake
+from .search_command import handle_search
 from .catcher_commands import handle_dark, handle_cooldown, handle_stop
 from .prompt_commands import handle_prompt_action
 from .premium_commands import handle_premium
@@ -37,6 +39,7 @@ _OWNER_ONLY_CMDS = {
     "save", "saved", "saves", "savedlist",
     "autoreply", "ar", "autoresponder", "trigger", "triggers",
     "dark", "stop", "cooldown", "mq", "mquality", "quality", "vq", "vquality", "add",
+    "awake", "keepalive", "keepawake",
 }
 
 
@@ -146,9 +149,15 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
     elif cmd in ["vcleave", "vcdisc", "vcdc", "leavevc"]:
         return handle_vc_leave(bot, token, channel_id, args, state, guild_id=guild_id)
 
-    # ── DONATE ──
+    # ── DONATE & AWAKE & SEARCH ──
     elif cmd in ["donate", "donations", "tip", "support"]:
         return handle_donate(prefix)
+
+    elif cmd in ["awake", "keepalive", "keepawake"]:
+        return handle_awake(args, state)
+
+    elif cmd in ["search", "google", "find", "web"]:
+        return handle_search(bot, token, channel_id, args, state)
 
     # ── STICKER MANAGER ──
     elif cmd == "add" and len(args) > 1 and args[1].lower() == "sticker":

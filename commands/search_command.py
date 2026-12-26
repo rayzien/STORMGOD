@@ -1,235 +1,171 @@
 """
-commands/search_command.py — Real-Time Web Search Engine Command with In-Message Button Scrolling
+commands/search_command.py — Reliable Public Web Search Command for STORM GOD (Pure ASCII)
 """
-import os
+import html
 import math
-import re
 import time
 import urllib.parse
 import requests
-from bs4 import BeautifulSoup
 
-# In-memory search cache to make pagination instant
-# Key: query_lower -> (timestamp, list_of_results)
 SEARCH_CACHE = {}
-CACHE_TTL = 300  # 5 minutes cache lifetime
+CACHE_TTL = 300  # 5 minutes
+_SEARCH_HEADERS = {
+    "User-Agent": "STORMGOD/7.0 (https://github.com/rayzien/STORMGOD)",
+    "Accept": "application/json",
+}
+
 
 def perform_web_search(query):
     """
-    Performs real-time web search across search engine endpoints.
+    Performs live web search via reliable public JSON APIs without anti-bot scraping:
+      1. DuckDuckGo Instant Answer API
+      2. Wikipedia OpenSearch API
+      3. StackExchange Search API (for dev/programming queries fallback)
     Returns list of dicts: [{'title': str, 'link': str, 'snippet': str}]
     """
-    query_clean = query.strip().lower()
-    
-    # Return cached results if available and fresh
+    query_clean = (query or "").strip()
+    if not query_clean:
+        return []
+
+    cache_k = query_clean.lower()
     now = time.time()
-    if query_clean in SEARCH_CACHE:
-        cache_time, cached_results = SEARCH_CACHE[query_clean]
-        if now - cache_time < CACHE_TTL:
+    if cache_k in SEARCH_CACHE:
+        cache_time, cached_results = SEARCH_CACHE[cache_k]
+        if (now - cache_time) < CACHE_TTL:
             return cached_results
 
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    }
     results = []
+    seen_links = set()
 
-    # 1. Primary Engine: DuckDuckGo Lite (Real-time live web search)
+    def _add(title, link, snippet=""):
+        t = html.unescape(str(title or "")).strip()
+        l = str(link or "").strip()
+        s = html.unescape(str(snippet or "")).strip()
+        if t and l and l.startswith(("http://", "https://")) and l not in seen_links:
+            seen_links.add(l)
+            results.append({"title": t, "link": l, "snippet": s})
+
+    # 1. DuckDuckGo Instant Answer JSON API
     try:
-        url = "https://lite.duckduckgo.com/lite/"
-        resp = requests.post(url, data={"q": query}, headers=headers, timeout=8)
-        if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, 'html.parser')
-            trs = soup.find_all('tr')
-            i = 0
-            while i < len(trs):
-                tr = trs[i]
-                a = tr.find('a', class_='result-link')
-                if a:
-                    title = a.get_text(strip=True)
-                    link = a.get('href', '')
-                    snippet = ''
-                    if i + 1 < len(trs):
-                        td_snip = trs[i+1].find('td', class_='result-snippet')
-                        if td_snip:
-                            snippet = td_snip.get_text(strip=True)
-                    if link and not link.startswith('https://duckduckgo.com/y.js'):
-                        results.append({'title': title, 'link': link, 'snippet': snippet})
-                i += 1
-    except Exception as e:
-        print(f"[SEARCH ENGINE] DDG Lite error: {e}")
+        r = requests.get(
+            "https://api.duckduckgo.com/",
+            params={"q": query_clean, "format": "json", "no_html": "1", "skip_disambig": "1"},
+            headers=_SEARCH_HEADERS,
+            timeout=8,
+        )
+        if r.status_code == 200:
+            data = r.json() or {}
+            if data.get("AbstractURL"):
+                _add(data.get("Heading") or query_clean, data["AbstractURL"], data.get("AbstractText") or "")
+            for topic in (data.get("RelatedTopics") or [])[:6]:
+                if isinstance(topic, dict) and topic.get("FirstURL"):
+                    txt = str(topic.get("Text") or "")
+                    title = txt.split(" - ", 1)[0][:70] or query_clean
+                    _add(title, topic["FirstURL"], txt)
+    except Exception:
+        pass
 
-    # 2. Fallback Engine: Google HTML Search
-    if not results:
+    # 2. Wikipedia OpenSearch API
+    try:
+        r = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "opensearch", "search": query_clean, "limit": 6, "format": "json"},
+            headers=_SEARCH_HEADERS,
+            timeout=8,
+        )
+        if r.status_code == 200:
+            payload = r.json()
+            if isinstance(payload, list) and len(payload) >= 4:
+                titles, descs, links = payload[1], payload[2], payload[3]
+                for idx, lnk in enumerate(links):
+                    t = titles[idx] if idx < len(titles) else query_clean
+                    d = descs[idx] if idx < len(descs) else ""
+                    _add(t, lnk, d)
+    except Exception:
+        pass
+
+    # 3. StackExchange public API fallback if still few hits
+    if len(results) < 3:
         try:
-            url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
-            resp = requests.get(url, headers=headers, timeout=8)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                for g in soup.find_all('div', class_='g'):
-                    anchors = g.find_all('a')
-                    h3 = g.find('h3')
-                    if anchors and h3:
-                        title = h3.get_text(strip=True)
-                        link = anchors[0].get('href', '')
-                        snip_div = g.find('div', class_='VwiC3b') or g.find('div', class_='st')
-                        snippet = snip_div.get_text(strip=True) if snip_div else ''
-                        if link.startswith('http'):
-                            results.append({'title': title, 'link': link, 'snippet': snippet})
-        except Exception as e:
-            print(f"[SEARCH ENGINE] Google fallback error: {e}")
+            r = requests.get(
+                "https://api.stackexchange.com/2.3/search/advanced",
+                params={"order": "desc", "sort": "relevance", "q": query_clean, "site": "stackoverflow", "pagesize": 4},
+                headers=_SEARCH_HEADERS,
+                timeout=8,
+            )
+            if r.status_code == 200:
+                for item in ((r.json() or {}).get("items") or []):
+                    _add(item.get("title"), item.get("link"), f"Score: {item.get('score', 0)} | Answers: {item.get('answer_count', 0)}")
+        except Exception:
+            pass
 
-    # Cache non-empty search results
     if results:
-        SEARCH_CACHE[query_clean] = (now, results)
-
+        if len(SEARCH_CACHE) >= 64:
+            oldest = sorted(SEARCH_CACHE.items(), key=lambda kv: kv[1][0])[:24]
+            for ok_k, _ in oldest:
+                SEARCH_CACHE.pop(ok_k, None)
+        SEARCH_CACHE[cache_k] = (now, results)
     return results
 
 
 def handle_search(bot, token, channel_id, args, state):
     """
-    Real-time web search engine command with in-message scrolling/pagination buttons.
-
+    Real-time web search command.
     Usage:
-      .search python tutorial       -> Search live web (Page 1)
-      .search python tutorial 2     -> Search live web (Page 2)
-      .google elon musk             -> Alias using .google
-      .find docker setup            -> Alias using .find
+      .search <query> [page]
+      .google <query> [page]
+      .find <query> [page]
     """
-    prefix = state.get("prefix", ".")
-    
+    prefix = (state or {}).get("prefix", ".")
     query = ""
     page = 1
 
     if len(args) > 1:
         if len(args) > 2 and args[-1].isdigit():
-            try:
-                page = int(args[-1])
-                query = " ".join(args[1:-1]).strip()
-            except ValueError:
-                query = " ".join(args[1:]).strip()
-                page = 1
+            page = max(1, int(args[-1]))
+            query = " ".join(args[1:-1]).strip()
         elif len(args) == 2 and args[1].isdigit():
-            page = int(args[1])
+            page = max(1, int(args[1]))
             query = ""
         else:
             query = " ".join(args[1:]).strip()
-            page = 1
 
-    # Guidance screen if no query provided
     if not query:
         lines = [
             "REAL-TIME WEB SEARCH ENGINE",
-            "──────────────────────────────────────────",
+            "------------------------------------------",
             f"Syntax: {prefix}search <query> [page]",
-            "Examples:",
-            f"  {prefix}search python tutorial",
-            f"  {prefix}search how to install docker",
-            f"  {prefix}search elon musk 2",
-            f"  {prefix}google discord selfbot",
-            "──────────────────────────────────────────",
-            "Features: Real-Time Live Web Search + In-Msg Buttons"
+            f"Example: {prefix}search python tutorial",
+            f"Aliases: {prefix}google | {prefix}find | {prefix}web",
         ]
-        text_msg = (
-            f"**[ REAL-TIME WEB SEARCH ENGINE ]**\n"
-            f"Search the live web directly inside Discord text messages.\n\n"
-            f"**Usage Examples:**\n"
-            f"- `{prefix}search python tutorial` — Search live web for Python tutorials\n"
-            f"- `{prefix}search how to install docker 2` — Search and turn to Page 2\n"
-            f"- `{prefix}google elon musk` — Use `.google` or `.search` alias"
-        )
-        return lines, "WEB SEARCH ENGINE GUIDE", text_msg
+        return lines, "WEB SEARCH GUIDE", f"Usage: `{prefix}search <query> [page]`"
 
-    # Perform real-time live web search
     results = perform_web_search(query)
-    
     total_results = len(results)
-    per_page = 3  # 3 web search results per page for clean Discord rendering
+    per_page = 3
     total_pages = max(1, math.ceil(total_results / per_page))
     page = max(1, min(page, total_pages))
 
     start_idx = (page - 1) * per_page
-    end_idx = start_idx + per_page
-    page_items = results[start_idx:end_idx]
+    page_items = results[start_idx:start_idx + per_page]
 
-    # Glass Card Image lines
     lines = [
-        f"Search: \"{query[:30]}\" | Web Results: {total_results}",
-        f"Page: {page}/{total_pages} | Real-Time Web Engine Active",
-        "──────────────────────────────────────────"
+        f"Query: {query[:36]} | Results: {total_results}",
+        f"Page: {page}/{total_pages}",
+        "------------------------------------------",
     ]
-
+    link_lines = []
     if not page_items:
-        lines.append(f"No web results found for query: '{query}'")
-        lines.append("Try refining your search terms.")
+        lines.append(f"No instant web matches found for '{query[:34]}'.")
+        search_url = f"https://duckduckgo.com/?q={urllib.parse.quote(query)}"
+        link_lines.append(f"Web Link: {search_url}")
     else:
         for idx, item in enumerate(page_items, start=start_idx + 1):
-            title = item['title'][:45]
-            link = item['link'][:45]
-            lines.append(f"{idx}. {title}")
-            lines.append(f"   Link: {link}")
+            lines.append(f"{idx}. {item['title'][:50]}")
+            if item.get("snippet"):
+                lines.append(f"   {item['snippet'][:52]}")
+            link_lines.append(f"{idx}. {item['link']}")
 
-    lines.append("──────────────────────────────────────────")
-    lines.append(f"Nav: {prefix}search {query} <page>")
-
-    # Build Interactive Discord Action Row Button Components for In-Message Scrolling
-    prev_page = max(1, page - 1)
-    next_page = min(total_pages, page + 1)
-    query_slug = re.sub(r'[^a-zA-Z0-9_]', '_', query)[:15]
-
-    components = [
-        {
-            "type": 1,
-            "components": [
-                {
-                    "type": 2,
-                    "style": 2,
-                    "label": "◀ Prev",
-                    "custom_id": f"search_{query_slug}_{prev_page}",
-                    "disabled": page == 1
-                },
-                {
-                    "type": 2,
-                    "style": 1,
-                    "label": f"Page {page}/{total_pages}",
-                    "custom_id": f"search_{query_slug}_{page}"
-                },
-                {
-                    "type": 2,
-                    "style": 2,
-                    "label": "Next ▶",
-                    "custom_id": f"search_{query_slug}_{next_page}",
-                    "disabled": page == total_pages
-                },
-                {
-                    "type": 2,
-                    "style": 3,
-                    "label": "Refresh 🔄",
-                    "custom_id": f"search_{query_slug}_{page}"
-                }
-            ]
-        }
-    ]
-
-    card_title = f"WEB SEARCH: \"{query[:20].upper()}\" ({page}/{total_pages})"
-
-    # Formatted Markdown Text Output
-    text_lines = [
-        f"🌐 **[ REAL-TIME WEB SEARCH — \"{query}\" ]**",
-        f"Found **{total_results}** web results. Showing Page **{page}/{total_pages}**:\n"
-    ]
-
-    if not page_items:
-        text_lines.append(f"No web results found for `{query}`.")
-    else:
-        for idx, item in enumerate(page_items, start=start_idx + 1):
-            t = item['title']
-            l = item['link']
-            s = item['snippet'] if item['snippet'] else "No snippet preview available."
-            text_lines.append(f"**{idx}. [{t}]({l})**")
-            text_lines.append(f"> {s}")
-            text_lines.append(f"🔗 `{l}`\n")
-
-    text_lines.append(f"Use buttons below or type `{prefix}search {query} <page>` to turn pages.")
-    text_msg = "\n".join(text_lines)
-
-    return lines, card_title, text_msg, components
+    lines.append("------------------------------------------")
+    lines.append(f"Page: {prefix}search {query[:24]} <page>")
+    return lines, f"WEB SEARCH ({page}/{total_pages})", "\n".join(link_lines)

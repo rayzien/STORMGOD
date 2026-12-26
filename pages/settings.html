@@ -177,6 +177,49 @@
                     <div id="spam-discord-servers-container" style="margin-top:10px; max-height:250px; overflow-y:auto; border:1px solid rgba(255,255,255,0.1); padding:10px; border-radius:4px; display:none; flex-direction:column; gap:10px;"></div>
                 </div>
             </div>
+
+            <!-- Always-Awake System Card -->
+            <div class="glass-card" id="settings-awake-card" style="background:rgba(12,12,16,0.52); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);">
+                <div class="card-num">CFG_4</div>
+                <div class="card-icon" style="color:var(--c2);">◈</div>
+                <h3 style="color:var(--c2);">Always-Awake System</h3>
+                <p>Keep Render Free Web Services, Discord Gateway sockets, Supabase, and local Windows hosts continuously awake.</p>
+
+                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                    <div>
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Enable Always-Awake Daemon</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Self-ping /healthz + Gateway liveness watchdog</span>
+                    </div>
+                    <div class="toggle-switch active" id="settingsAwakeSwitch" onclick="toggleSettingsAwake()"></div>
+                </div>
+
+                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                    <div>
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Prevent Local OS Sleep (Windows)</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Holds Windows execution lock when running locally</span>
+                    </div>
+                    <div class="toggle-switch" id="settingsAwakeSleepSwitch" onclick="toggleSettingsAwakeSleep()"></div>
+                </div>
+
+                <div class="form-group">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">External Render / Public Health URL (Optional override)</label>
+                    <input type="url" id="awake_keep_alive_url" placeholder="https://your-app.onrender.com/healthz" style="width:100%; padding:10px; background:rgba(0,0,0,0.5); border:1px solid rgba(255,255,255,0.16); color:#fff; border-radius:4px;">
+                </div>
+
+                <div class="form-group" style="margin-top:12px;">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">HTTP Self-Ping Interval (60-840 sec)</label>
+                    <input type="number" id="awake_interval_sec" min="60" max="840" value="480" style="width:100%; padding:10px; background:rgba(0,0,0,0.5); border:1px solid rgba(255,255,255,0.16); color:#fff; border-radius:4px;">
+                </div>
+
+                <div id="settings-awake-telemetry" style="font-family:monospace; font-size:11px; color:rgba(255,255,255,0.7); background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.08); padding:10px; margin-top:12px; border-radius:4px; line-height:1.5;">
+                    Target: resolving... | HTTP Pings: 0 | Watchdog Restarts: 0
+                </div>
+
+                <div style="display:flex; gap:10px; margin-top:14px; flex-wrap:wrap;">
+                    <button type="button" class="btn" style="flex:1; padding:10px 14px; font-size:12px;" onclick="saveSettingsAwake()">SAVE AWAKE CONFIG</button>
+                    <button type="button" class="btn btn-secondary" style="flex:1; padding:10px 14px; font-size:12px;" onclick="pingAwakeNow('ping_all')">TEST PING NOW</button>
+                </div>
+            </div>
         </div>
 
 
@@ -207,7 +250,7 @@
     <!-- Sidebar Menu Placeholder -->
     <div id="sidebar-placeholder"></div>
 
-    <script src="/common/common.js?v=10"></script>
+    <script src="/common/common.js?v=11"></script>
     <script src="/common/navigationbar.js?v=7"></script>
     <script src="/common/menue.js"></script>
 </body>

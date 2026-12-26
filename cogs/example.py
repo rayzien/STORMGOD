@@ -16,11 +16,11 @@ def handle_hello(ctx):
     target = " ".join(ctx.args[1:]).strip() or ctx.author_name
     lines = [
         f"Hello, {target}!",
-        "──────────────────────────────────────────",
+        "------------------------------------------",
         "This response came from cogs/example.py",
         f"Hot-reload anytime: {ctx.prefix}cog reload example",
     ]
-    return lines, "EXAMPLE COG", f"🧩 Hello, **{target}**! (from `cogs/example.py`)"
+    return lines, "EXAMPLE COG", f"Hello, {target}! (from cogs/example.py)"
 
 
 def setup(registry):

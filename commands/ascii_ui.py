@@ -270,6 +270,7 @@ def send_ascii_animated(token, channel_id, cmd_name, title, lines, extra_text=""
         bot=None,
         reply_to_message_id=reply_to_message_id,
         guild_id=guild_id,
+        header_bot=bot,
     )
     if not ok or not msg_id:
         return utils.send_text_to_discord(token, channel_id, final_msg, bot=bot, reply_to_message_id=reply_to_message_id, guild_id=guild_id)
@@ -278,11 +279,11 @@ def send_ascii_animated(token, channel_id, cmd_name, title, lines, extra_text=""
         try:
             time.sleep(0.28)
             frame2 = _build_anim_frame(title or cmd_name.upper(), 2, f"Rendering .{cmd_name} output...")
-            utils.edit_text_message(token, channel_id, msg_id, frame2)
-            time.sleep(0.28)
+            utils.edit_text_message(token, channel_id, msg_id, frame2, bot=bot)
+            time.sleep(0.45)
             chunks = utils._chunk_discord_text(final_msg, max_len=1950)
             if chunks:
-                edited = utils.edit_text_message(token, channel_id, msg_id, chunks[0])
+                edited = utils.edit_text_message(token, channel_id, msg_id, chunks[0], bot=bot)
                 if not edited:
                     utils.send_text_to_discord(
                         token,
@@ -294,7 +295,7 @@ def send_ascii_animated(token, channel_id, cmd_name, title, lines, extra_text=""
                     )
                     return
                 for extra_chunk in chunks[1:]:
-                    utils.send_text_to_discord(token, channel_id, extra_chunk)
+                    utils.send_text_to_discord(token, channel_id, extra_chunk, bot=bot)
         except Exception:
             try:
                 utils.send_text_to_discord(

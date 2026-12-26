@@ -2460,10 +2460,505 @@ def test_review_findings_regressions(tmp_path, monkeypatch):
     assert voice_engine.send_voice_message_from_source("tok.rev.1", "888", "bad\x00path.mp3")["ok"] is False
 
 
+def test_awake_engine_url_resolution_ssrf_and_http_ping(tmp_path, monkeypatch):
+    import awake_engine
+
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: False)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+    (tmp_path / "config.txt").write_text("token=tok.awake.1\n", encoding="utf-8")
+
+    # Public vs unsafe SSRF URL checks
+    assert awake_engine.is_safe_public_url("https://stormgod.onrender.com/healthz") is True
+    assert awake_engine.is_safe_public_url("https://stormgod.onrender.com") is True
+    assert awake_engine.is_safe_public_url("http://127.0.0.1:8085/healthz") is False
+    assert awake_engine.is_safe_public_url("http://localhost:8085/healthz") is False
+    assert awake_engine.is_safe_public_url("http://169.254.169.254/latest/meta-data/") is False
+    assert awake_engine.is_safe_public_url("http://10.0.0.5/healthz") is False
+    assert awake_engine.is_safe_public_url("http://100.64.0.1/healthz") is False
+    assert awake_engine.is_safe_public_url("http://[::ffff:127.0.0.1]/healthz") is False
+    assert awake_engine.is_safe_public_url("https://public.example.com:22/healthz") is False
+    assert awake_engine.is_safe_public_url("file:///etc/passwd") is False
+
+    mgr = awake_engine.AwakeManager()
+    monkeypatch.setattr(awake_engine, "_resolve_host_ips", lambda host: ["93.184.216.34"])
+    # Explicit keep_alive_url > RENDER_EXTERNAL_URL > RENDER_EXTERNAL_HOSTNAME > learned public host
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://demo-app.onrender.com")
+    assert mgr.resolve_target_url({}) == "https://demo-app.onrender.com/healthz"
+
+    monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "host-only.onrender.com")
+    assert mgr.resolve_target_url({}) == "https://host-only.onrender.com/healthz"
+
+    monkeypatch.delenv("RENDER_EXTERNAL_HOSTNAME", raising=False)
+    mgr.observe_request_host("stormgod-custom.onrender.com", scheme="https")
+    assert mgr.resolve_target_url({}) == "https://stormgod-custom.onrender.com/healthz"
+
+    # Loopback headers must never be learned as external keep-alive URL
+    mgr.observe_request_host("127.0.0.1:8085", scheme="http")
+    assert mgr.resolve_target_url({}) == "https://stormgod-custom.onrender.com/healthz"
+
+    # Explicit config keep_alive_url takes priority when valid public URL
+    assert mgr.resolve_target_url({"keep_alive_url": "https://my.app.example/healthz"}) == "https://my.app.example/healthz"
+
+    # HTTP ping tracking (success + failure)
+    import requests as _req
+    ping_urls = []
+
+    def _fake_get(url, headers=None, timeout=10, allow_redirects=False):
+        ping_urls.append(url)
+        if "fail" in url:
+            return SimpleNamespace(status_code=503, text="unavailable")
+        return SimpleNamespace(status_code=200, text='{"status":"ok"}')
+
+    monkeypatch.setattr(_req, "get", _fake_get)
+    utils.write_config({"keep_alive_url": "https://ok-node.onrender.com/healthz", "awake_enabled": "true"})
+    ok_res = mgr.ping_http_now()
+    assert ok_res["ok"] is True
+    assert ok_res["status_code"] == 200
+    assert ping_urls[-1] == "https://ok-node.onrender.com/healthz"
+
+    utils.write_config({"keep_alive_url": "https://fail-node.onrender.com/healthz"})
+    bad_res = mgr.ping_http_now()
+    assert bad_res["ok"] is False
+    assert bad_res["status_code"] == 503
+    snap = mgr.status_snapshot()
+    assert snap["ping_count"] >= 1 and snap["ping_fail_count"] >= 1
+
+    # DNS rejection fail-closed & updates _last_http_ping_ts so daemon does not spin every 15s
+    def _dns_fail(host):
+        raise OSError("nxdomain")
+
+    monkeypatch.setattr(awake_engine, "_resolve_host_ips", _dns_fail)
+    prev_ts = mgr._last_http_ping_ts
+    dns_rej = mgr.ping_http_now()
+    assert dns_rej["ok"] is False and mgr._last_http_ping_ts > prev_ts
 
 
+def test_awake_engine_gateway_watchdog_and_supabase_and_win32_sleep(tmp_path, monkeypatch):
+    import awake_engine
+
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: True)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+    monkeypatch.setattr(supabase_db, "get_all_config", lambda use_cache=True: {"token": "tok.wd.1"})
+    monkeypatch.setattr(supabase_db, "set_many_config", lambda *a, **k: True)
+    (tmp_path / "config.txt").write_text("token=tok.wd.1\n", encoding="utf-8")
+
+    # Supabase lightweight health ping
+    db_pings = []
+    monkeypatch.setattr(supabase_db, "ping_health", lambda: (db_pings.append(1), True)[1], raising=False)
+    mgr = awake_engine.AwakeManager()
+    db_res = mgr.ping_supabase_now()
+    assert db_res["ok"] is True and len(db_pings) == 1
+
+    # Gateway liveness watchdog heals stalled disconnected slots while sparing healthy ones
+    wake = threading.Event()
+    rt = main.TokenRuntimeManager(runner=lambda *a: None, wake_event=wake)
+
+    class _FakeGw:
+        def __init__(self, connected):
+            self.connected = connected
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            self.connected = False
+
+    healthy_gw = _FakeGw(True)
+    stalled_gw = _FakeGw(False)
+    now = time.time()
+    rt._slots[1] = {
+        "slot_id": 1,
+        "token": "tok.healthy",
+        "stop_event": threading.Event(),
+        "done": False,
+        "gateway": healthy_gw,
+        "thread": SimpleNamespace(is_alive=lambda: True),
+        "started_at": now - 200,
+    }
+    rt._slots[2] = {
+        "slot_id": 2,
+        "token": "tok.stalled",
+        "stop_event": threading.Event(),
+        "done": False,
+        "gateway": stalled_gw,
+        "thread": SimpleNamespace(is_alive=lambda: True),
+        "started_at": now - 200,
+        "disconnected_since": now - 150,
+    }
+
+    restarted = rt.check_and_heal_slots(max_disconnect_sec=90)
+    assert restarted == [2]
+    assert stalled_gw.closed is True
+    assert rt._slots[2]["stop_event"].is_set()
+    assert healthy_gw.closed is False and not rt._slots[1]["stop_event"].is_set()
+    assert wake.is_set()
+
+    # Startup grace (<30s) is spared; dead worker thread is healed
+    grace_gw = _FakeGw(False)
+    rt._slots[3] = {"token": "tok.grace", "stop_event": threading.Event(), "done": False, "gateway": grace_gw, "thread": SimpleNamespace(is_alive=lambda: True), "started_at": now - 5, "disconnected_since": 0.0}
+    rt._slots[4] = {"token": "tok.dead", "stop_event": threading.Event(), "done": False, "gateway": None, "thread": SimpleNamespace(is_alive=lambda: False), "started_at": now - 50, "disconnected_since": 0.0}
+    healed2 = rt.check_and_heal_slots(max_disconnect_sec=90)
+    assert healed2 == [4] and grace_gw.closed is False and rt._slots[3]["disconnected_since"] == 0.0
+
+    # Windows sleep prevention sets ES_CONTINUOUS | ES_SYSTEM_REQUIRED and clears on disable
+    win_calls = []
+    mgr.set_execution_state_fn = lambda flags: win_calls.append(flags) or 1
+    monkeypatch.setenv("RENDER", "false")
+    monkeypatch.setenv("DOCKER", "0")
+    mgr.apply_os_sleep_policy(prevent_sleep=True, platform_name="nt")
+    mgr.apply_os_sleep_policy(prevent_sleep=False, platform_name="nt")
+    assert len(win_calls) == 2 and (win_calls[0] & 0x80000001) == 0x80000001 and win_calls[1] == 0x80000000
 
 
+def test_web_server_awake_endpoints_command_and_workflow(tmp_path, monkeypatch):
+    import awake_engine
+    import commands
+
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: False)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+    (tmp_path / "config.txt").write_text("token=tok.web.1\nlistener_id=self\nprefix=.\n", encoding="utf-8")
+
+    # Ensure workflow file & dockerignore hygiene exist
+    import os as _os
+    repo_root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    wf_file = _os.path.join(repo_root, ".github", "workflows", "keep_awake.yml")
+    assert _os.path.isfile(wf_file), "Missing .github/workflows/keep_awake.yml"
+    wf_text = open(wf_file, "r", encoding="utf-8").read()
+    assert "cron:" in wf_text and "workflow_dispatch:" in wf_text and "RENDER_HEALTH_URL" in wf_text
+    di_text = open(_os.path.join(repo_root, ".dockerignore"), "r", encoding="utf-8").read()
+    assert ".github" in di_text
+
+    # UI presence while preserving single #home-suser-query search box
+    idx_html = open(_os.path.join(repo_root, "pages", "index.html"), "r", encoding="utf-8").read()
+    set_html = open(_os.path.join(repo_root, "pages", "settings.html"), "r", encoding="utf-8").read()
+    assert "home-awake-panel" in idx_html or "home-awake-badge" in idx_html
+    assert "settings-awake-card" in set_html
+
+    # Test /api/awake GET & POST on live test HTTPServer
+    import requests as _req
+    monkeypatch.setattr(_req, "get", lambda *a, **k: SimpleNamespace(status_code=200, text='{"status":"ok"}'))
+    monkeypatch.setattr(awake_engine, "_resolve_host_ips", lambda host: ["93.184.216.34"])
+    awake_engine.AWAKE_MANAGER._learned_public_url = ""
+    srv = HTTPServer(("127.0.0.1", 0), web_server.CustomHTTPRequestHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Unauthenticated /healthz or / without DASHBOARD_PASSWORD with spoofed Host/X-Forwarded-Host must NOT poison _learned_public_url
+        req_spoof = urllib.request.Request(
+            f"http://127.0.0.1:{port}/healthz",
+            headers={"X-Forwarded-Host": "evil-attacker.example", "X-Forwarded-Proto": "http"},
+        )
+        urllib.request.urlopen(req_spoof, timeout=5)
+        assert awake_engine.AWAKE_MANAGER._learned_public_url == ""
+
+        req_spoof_root = urllib.request.Request(
+            f"http://127.0.0.1:{port}/",
+            headers={"Host": "evil-attacker.example"},
+        )
+        urllib.request.urlopen(req_spoof_root, timeout=5)
+        assert awake_engine.AWAKE_MANAGER._learned_public_url == ""
+
+        r0 = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/awake", timeout=5)
+        d0 = json.loads(r0.read().decode("utf-8"))
+        assert r0.status == 200 and "enabled" in d0 and "interval_sec" in d0
+
+        # String "false" must disable awake_enabled rather than coerce truthy
+        req_str_false = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/awake",
+            data=json.dumps({"awake_enabled": "false", "awake_prevent_sleep": "false"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        d_false = json.loads(urllib.request.urlopen(req_str_false, timeout=5).read().decode("utf-8"))
+        assert d_false["awake"]["enabled"] is False and d_false["awake"]["prevent_sleep"] is False
+
+        # /api/config must also reject unsafe keep_alive_url (including whitespace/newline padded keys)
+        for bad_k in ("keep_alive_url", " keep_alive_url\n"):
+            req_cfg_bad = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/config",
+                data=json.dumps({bad_k: "http://100.64.0.1/healthz"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_cfg_bad, timeout=5)
+                assert False, f"Expected HTTPError 400 on /api/config with {bad_k!r}"
+            except urllib.error.HTTPError as he:
+                assert he.code == 400
+
+        # SSRF unsafe URL must return HTTP 400
+        req_bad = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/awake",
+            data=json.dumps({"keep_alive_url": "http://127.0.0.1:9999/healthz"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_bad, timeout=5)
+            assert False, "Expected HTTPError 400 for unsafe local keep_alive_url"
+        except urllib.error.HTTPError as he:
+            assert he.code == 400
+
+        req_ok = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/awake",
+            data=json.dumps({"awake_enabled": True, "awake_interval_sec": 300, "keep_alive_url": "https://alive.onrender.com/healthz", "action": "ping"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        r1 = urllib.request.urlopen(req_ok, timeout=5)
+        d1 = json.loads(r1.read().decode("utf-8"))
+        assert r1.status == 200 and d1["awake"]["enabled"] is True and d1["ping"]["ok"] is True
+
+        # _build_state_snapshot includes awake
+        snap = web_server._build_state_snapshot()
+        assert "awake" in snap and snap["awake"]["interval_sec"] == 300
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Test .awake chat command produces ASCII output cleanly
+    sent_msgs = []
+    monkeypatch.setattr(utils, "send_text_to_discord", lambda tok, cid, msg, **kw: (sent_msgs.append(str(msg)), True)[1])
+    monkeypatch.setattr(commands, "send_text_to_discord", utils.send_text_to_discord, raising=False)
+    for c in (".awake status", ".awake interval 360", ".awake ping", ".awake off", ".awake on"):
+        commands.execute(c, ".", {"prefix": "."}, "tok.web.1", "888", "100", "owner", None, lambda *a: None)
+    assert len(sent_msgs) == 5
+    for m in sent_msgs:
+        assert not [ch for ch in m if ord(ch) > 127 and ch not in "—–…"], m
 
 
+def test_utils_unified_headers_retry_and_discum_client_sync(tmp_path, monkeypatch):
+    import base64
+    import discum
+    import requests as _req
 
+    # 1. utils.CONFIG_FILE isolation prevents mutating repo config.txt
+    custom_cfg = tmp_path / "isolated_cfg.txt"
+    monkeypatch.setattr(utils, "CONFIG_FILE", str(custom_cfg), raising=False)
+    utils.write_config({"token": "iso.tok.1", "prefix": "!"})
+    assert utils.read_config()["token"] == "iso.tok.1"
+    assert custom_cfg.exists()
+
+    # 2. discord_api_headers includes modern UA + coherent base64 X-Super-Properties + Origin/Referer
+    hdrs = utils.discord_api_headers("iso.tok.1")
+    assert "Chrome/131" in hdrs["User-Agent"]
+    assert "X-Super-Properties" in hdrs and hdrs["Origin"] == "https://discord.com"
+    sp = json.loads(base64.b64decode(hdrs["X-Super-Properties"]).decode("utf-8"))
+    assert sp["browser_user_agent"] == hdrs["User-Agent"]
+    assert int(sp["client_build_number"]) >= 360000
+
+    # 3. send_text_message_with_id honors 429 retry_after cleanly and recovers
+    attempts = []
+
+    def _fake_post(url, headers=None, json=None, timeout=10):
+        attempts.append(len(attempts) + 1)
+        if len(attempts) == 1:
+            return SimpleNamespace(status_code=429, text='{"retry_after": 0.01}', json=lambda: {"retry_after": 0.01})
+        return SimpleNamespace(status_code=200, text='{"id": "msg_after_429"}', json=lambda: {"id": "msg_after_429"})
+
+    monkeypatch.setattr(_req, "post", _fake_post)
+    ok, mid = utils.send_text_message_with_id("iso.tok.1", "999", "hello retry")
+    assert ok is True and mid == "msg_after_429" and len(attempts) == 2
+
+    # 3b. send_text_message_with_id aborts immediately on 401/403 across multi-chunk or bot failure
+    class _Bot403:
+        def sendMessage(self, *a):
+            return SimpleNamespace(status_code=403)
+    post_403_calls = []
+    monkeypatch.setattr(_req, "post", lambda *a, **k: (post_403_calls.append(1), SimpleNamespace(status_code=403))[1])
+    ok_403, _ = utils.send_text_message_with_id("iso.tok.1", "999", "x" * 2500, bot=_Bot403())
+    assert ok_403 is False and len(post_403_calls) == 0
+
+    # 3c. get_self_info decodes base64 snowflake fallback when REST lacks id and never caches empty id
+    snow_uid = "100200300400500"
+    snow_tok = base64.b64encode(snow_uid.encode("utf-8")).decode("ascii").rstrip("=") + ".x.y"
+    monkeypatch.setattr(_req, "get", lambda *a, **k: SimpleNamespace(status_code=200, json=lambda: {}))
+    utils.self_info_cache.pop(snow_tok, None)
+    assert utils.get_self_info(snow_tok)["id"] == snow_uid
+    assert snow_tok not in utils.self_info_cache
+
+    # 4. create_discum_client passes unified user_agent and valid CaseInsensitiveDict session headers
+    captured_kw = []
+    monkeypatch.setattr(discum, "Client", lambda **kw: (captured_kw.append(kw), SimpleNamespace(s=SimpleNamespace(headers={})))[1])
+    monkeypatch.delenv("DISCORD_BUILD_NUM", raising=False)
+    main.create_discum_client("iso.tok.1")
+    assert captured_kw[0]["user_agent"] == utils.DISCORD_USER_AGENT
+    assert "x_fingerprint" not in captured_kw[0]
+    from requests.structures import CaseInsensitiveDict
+    fake_bot = SimpleNamespace(s=SimpleNamespace(headers=CaseInsensitiveDict({"User-Agent": utils.DISCORD_USER_AGENT, "X-Super-Properties": "abc", "X-Fingerprint": "fp123"})))
+    hdrs_with_bot = utils.discord_api_headers("iso.tok.1", bot=fake_bot)
+    assert hdrs_with_bot["X-Super-Properties"] == "abc" and hdrs_with_bot["X-Fingerprint"] == "fp123"
+
+
+def test_commands_fixes_search_suser_trigger_say_emoji_sticker_purge_ascii(tmp_path, monkeypatch):
+    import base64
+    import cog_manager
+    import commands
+    import requests as _req
+    from cogs import suser as suser_cog
+    from commands import emoji_commands, search_command, sticker_commands, utility_commands
+
+    self_uid = "100200300400500"
+    tok_prefix = base64.b64encode(self_uid.encode("utf-8")).decode("ascii").rstrip("=")
+    tok_a = f"{tok_prefix}.a.sig1"
+    tok_b = f"{tok_prefix}.b.sig2"
+
+    cfg_path = tmp_path / "config.txt"
+    cfg_path.write_text(f"token={tok_a}\nlistener_id=self\nprefix=.\n", encoding="utf-8")
+    monkeypatch.setattr(utils, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(utils, "CONFIG_FILE", str(cfg_path), raising=False)
+    monkeypatch.setattr(supabase_db, "is_enabled", lambda: False)
+    monkeypatch.setattr(supabase_db, "get_env_discord_token", lambda *a, **k: "")
+    monkeypatch.setattr(sticker_commands, "STICKER_FILE", str(tmp_path / "stickers.json"))
+    monkeypatch.setattr(utility_commands, "AUTOREPLY_FILE", str(tmp_path / "autoreply.json"))
+
+    cm = cog_manager.get_cog_manager()
+    cm.bootstrap()
+
+    sent_msgs = []
+    monkeypatch.setattr(utils, "send_text_to_discord", lambda tok, cid, msg, **kw: (sent_msgs.append(str(msg)), True)[1])
+    monkeypatch.setattr(commands, "send_text_to_discord", utils.send_text_to_discord, raising=False)
+
+    # 1. .search / .google / .find must work cleanly via JSON public APIs (Wikipedia/DDG IA/StackExchange) without emojis
+    search_command.SEARCH_CACHE.clear()
+
+    def _fake_search_get(url, params=None, headers=None, timeout=8):
+        if "wikipedia.org" in url:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: ["python", ["Python (programming language)"], ["High-level language."], ["https://en.wikipedia.org/wiki/Python_(programming_language)"]],
+            )
+        if "duckduckgo.com" in url:
+            return SimpleNamespace(status_code=200, json=lambda: {"Heading": "Python", "AbstractText": "Interpreted language", "AbstractURL": "https://python.org", "RelatedTopics": []})
+        return SimpleNamespace(status_code=200, json=lambda: {"items": []})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_req, "get", _fake_search_get)
+        for sc in (".search python", ".google python", ".find python"):
+            before = len(sent_msgs)
+            commands.execute(sc, ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", None, lambda *a: None)
+            assert len(sent_msgs) == before + 1
+            assert "COMMAND NOT FOUND" not in sent_msgs[-1]
+            assert "Python" in sent_msgs[-1]
+            assert not [ch for ch in sent_msgs[-1] if ord(ch) > 127 and ch not in "—–…"]
+    utils.self_info_cache.pop(tok_a, None)
+
+    # 2. .suser <name> (1 arg) defaults to "all" scope instead of returning USAGE error
+    bg_threads = []
+    monkeypatch.setattr(suser_cog, "_fetch_guilds", lambda t: ([{"id": "1", "name": "TestSrv"}], 200, ""))
+    monkeypatch.setattr(suser_cog, "scan_guilds_gently", lambda t, g, q, **kw: ([("1", "TestSrv", [{"user": {"id": "77", "username": "rayzien", "global_name": "Rayzien"}, "nick": ""}])], 1, 0, ""))
+    monkeypatch.setattr(suser_cog, "_search_relationships_and_dms", lambda t, q: [])
+    orig_thread = threading.Thread
+
+    def _capture_thread(*a, **kw):
+        t = orig_thread(*a, **kw)
+        bg_threads.append(t)
+        return t
+
+    monkeypatch.setattr(suser_cog.threading, "Thread", _capture_thread)
+    before = len(sent_msgs)
+    commands.execute(".suser rayzien", ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", None, lambda *a: None)
+    for t in bg_threads:
+        t.join(timeout=3)
+    combined_suser = "\n".join(sent_msgs[before:])
+    assert "USER FINDER USAGE" not in combined_suser
+    assert "rayzien" in combined_suser.lower()
+    assert not [ch for ch in combined_suser if ord(ch) > 127 and ch not in "—–…"]
+
+    # 3. .trigger add supports '->' and '=>' and '|' cleanly
+    utility_commands.AUTOREPLY_DATA["triggers"] = {}
+    for trig_cmd in (".trigger add ping -> pong", ".trigger add wave => hi", ".trigger add pipe | answer"):
+        before = len(sent_msgs)
+        commands.execute(trig_cmd, ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", None, lambda *a: None)
+        assert "SYNTAX ERROR" not in sent_msgs[-1], f"{trig_cmd} failed: {sent_msgs[-1]}"
+    merged = utility_commands.get_merged_triggers()
+    assert merged["ping"] == "pong" and merged["wave"] == "hi" and merged["pipe"] == "answer"
+
+    # 4. .say preserves spacing and falls back cleanly when bot.sendMessage fails
+    class _BrokenBot:
+        def sendMessage(self, *a, **k):
+            raise RuntimeError("socket down")
+
+    before = len(sent_msgs)
+    commands.execute(".say   keep   spaces", ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", _BrokenBot(), lambda *a: None)
+    assert sent_msgs[-1] == "keep   spaces"
+
+    # 5. emoji_commands cache isolation across tokens + REST fallback on send
+    emoji_commands.EMOJI_CACHE.clear()
+
+    def _fake_emoji_get(url, headers=None, timeout=10):
+        tok = (headers or {}).get("Authorization", "")
+        if url.endswith("/users/@me/guilds"):
+            gid = "gA" if tok == tok_a else "gB"
+            return SimpleNamespace(status_code=200, json=lambda: [{"id": gid, "name": f"Guild_{gid}"}])
+        if "/emojis" in url:
+            ename = "alpha_only" if "gA" in url else "beta_only"
+            return SimpleNamespace(status_code=200, json=lambda: [{"id": "111", "name": ename, "animated": False}])
+        return SimpleNamespace(status_code=404, json=lambda: {})
+
+    monkeypatch.setattr(_req, "get", _fake_emoji_get)
+    em_a = emoji_commands._build_full_cache(tok_a, force_refresh=True)
+    em_b = emoji_commands._build_full_cache(tok_b, force_refresh=True)
+    assert any(e["name"] == "alpha_only" for glist in em_a.values() for e in glist)
+    assert not any(e["name"] == "alpha_only" for glist in em_b.values() for e in glist)
+    assert any(e["name"] == "beta_only" for glist in em_b.values() for e in glist)
+    # .e alpha_only with failing bot falls back cleanly via REST send_text_to_discord
+    before = len(sent_msgs)
+    commands.execute(".e alpha_only", ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", _BrokenBot(), lambda *a: None)
+    assert "cdn.discordapp.com/emojis/111.png" in sent_msgs[-1]
+
+    # 6. sticker_commands falls back via REST send_text_to_discord when bot.sendMessage fails
+    sticker_commands.save_sticker_collection({"servers": {"g1": {"name": "Guild 1", "stickers": [{"id": "222", "name": "wave", "url": "https://cdn.discordapp.com/stickers/222.png"}]}}})
+    commands.execute(".sticker wave", ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", _BrokenBot(), lambda *a: None)
+    assert "cdn.discordapp.com/stickers/222.png" in sent_msgs[-1]
+
+    # 7. .purge prioritizes self_id over caller author_id, honors 429 on GET+DELETE, supports multi-channel .purge all, and stops on 401/403
+    from commands import purge_commands
+    purge_del_calls = []
+    get_hits = []
+
+    def _fake_purge_get(url, headers=None, timeout=10):
+        get_hits.append(url)
+        if len(get_hits) == 1:
+            return SimpleNamespace(status_code=429, json=lambda: {"retry_after": 0.01})
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: [
+                {"id": "m_other", "author": {"id": "777777"}},
+                {"id": "m1", "author": {"id": self_uid}},
+                {"id": "m2", "author": {"id": self_uid}},
+                {"id": "m3", "author": {"id": self_uid}},
+            ],
+        )
+
+    def _fake_purge_del(url, headers=None, timeout=10):
+        purge_del_calls.append(url.split("/")[-1])
+        if len(purge_del_calls) == 1:
+            return SimpleNamespace(status_code=429, json=lambda: {"retry_after": 0.01})
+        if len(purge_del_calls) == 2:
+            return SimpleNamespace(status_code=204)
+        return SimpleNamespace(status_code=401)
+
+    monkeypatch.setattr(_req, "get", _fake_purge_get)
+    monkeypatch.setattr(_req, "delete", _fake_purge_del)
+    monkeypatch.setattr(purge_commands.time, "sleep", lambda s: None)
+    # Caller author_id='777777' must NOT delete 'm_other'; must delete self_uid's m1/m2 and stop on 401
+    p_lines, p_title, _ = purge_commands.handle_purge(_BrokenBot(), tok_a, "888", "777777", [".purge", "3"], {"prefix": "."})
+    assert purge_del_calls == ["m1", "m1", "m2"]
+    assert "401" in "\n".join(p_lines)
+
+    # Multi-channel .purge all iterates target_channel + channel_id
+    all_gets = []
+    monkeypatch.setattr(_req, "get", lambda u, **kw: (all_gets.append(u), SimpleNamespace(status_code=200, json=lambda: []))[1])
+    purge_commands.handle_purge(_BrokenBot(), tok_a, "888", self_uid, [".purge", "all"], {"prefix": ".", "target_channel": "111,222"})
+    assert any("channels/111/" in u for u in all_gets) and any("channels/222/" in u for u in all_gets) and any("channels/888/" in u for u in all_gets)
+
+    # 8. .history & .cog list contain zero Unicode emojis
+    for c in (".history", ".cog list"):
+        before = len(sent_msgs)
+        commands.execute(c, ".", {"prefix": "."}, tok_a, "888", self_uid, "owner", _BrokenBot(), lambda *a: None)
+        assert not [ch for ch in sent_msgs[-1] if ord(ch) > 127 and ch not in "—–…"], f"{c} leaked unicode: {sent_msgs[-1]}"

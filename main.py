@@ -1,3 +1,4 @@
+import json
 import threading
 import os
 import time
@@ -36,16 +37,19 @@ if DEPENDENCIES_INSTALLED:
     import spawner
     import interaction_handler
     import web_server
-from utils import is_token_key, normalize_token, patch_discum_types, safe_session_user
-
-DEFAULT_DISCORD_BUILD_NUM = 336734
+from utils import DEFAULT_DISCORD_BUILD_NUM, DISCORD_USER_AGENT, is_token_key, normalize_token, patch_discum_types, safe_session_user
 
 
 def create_discum_client(token):
-    """Instantiate discum.Client without blocking startup on broken discord.com JS scraping."""
+    """Instantiate discum.Client with unified Chrome UA/build_num and real X-Fingerprint."""
     raw_build = (os.getenv("DISCORD_BUILD_NUM") or "").strip()
     build_num = int(raw_build) if raw_build.isdigit() else DEFAULT_DISCORD_BUILD_NUM
-    return discum.Client(token=token, build_num=build_num, log=False)
+    return discum.Client(
+        token=token,
+        build_num=build_num,
+        user_agent=DISCORD_USER_AGENT,
+        log=False,
+    )
 
 
 def desired_tokens_from_config(config):
@@ -81,9 +85,10 @@ def desired_tokens_from_config(config):
 class TokenRuntimeManager:
     """Reconciles live Discord gateway worker threads with config changes."""
 
-    def __init__(self, runner, on_status_change=None):
+    def __init__(self, runner, on_status_change=None, wake_event=None):
         self._runner = runner
         self._on_status_change = on_status_change
+        self._wake_event = wake_event
         self._lock = threading.RLock()
         self._slots = {}  # slot_id -> {"token": str, "stop_event": Event, "gateway": obj|None, "auth_failed": bool, "retry_after": float, "failures": int}
         self._configured_count = 0
@@ -303,6 +308,8 @@ class TokenRuntimeManager:
             "done": False,
             "failures": failures,
             "retry_after": 0.0,
+            "started_at": time.time(),
+            "disconnected_since": 0.0,
         }
         self._slots[slot_id] = entry
 
@@ -347,6 +354,62 @@ class TokenRuntimeManager:
                 elif cur["done"] and not cur["auth_failed"] and now >= cur.get("retry_after", 0.0):
                     failures = cur.get("failures", 0)
                     self._launch_slot_locked(slot_id, tok, failures=failures)
+
+    def check_and_heal_slots(self, max_disconnect_sec=90):
+        """Detects stalled or disconnected Discord Gateway slots and triggers clean restart."""
+        now = time.time()
+        restarted = []
+        to_close = []
+        with self._lock:
+            for slot_id, entry in list(self._slots.items()):
+                stop_ev = entry.get("stop_event")
+                if entry.get("done") or (stop_ev is not None and stop_ev.is_set()):
+                    continue
+                th = entry.get("thread")
+                gw = entry.get("gateway")
+                started_at = float(entry.get("started_at") or now)
+
+                if th is not None and hasattr(th, "is_alive") and not th.is_alive():
+                    entry["done"] = True
+                    entry["retry_after"] = max(float(entry.get("retry_after") or 0.0), now + 5.0)
+                    if stop_ev is not None:
+                        stop_ev.set()
+                    restarted.append(slot_id)
+                    continue
+
+                if gw is not None:
+                    is_conn = bool(getattr(gw, "connected", False))
+                    if is_conn:
+                        entry["disconnected_since"] = 0.0
+                    else:
+                        disc_since = float(entry.get("disconnected_since") or 0.0)
+                        if disc_since <= 0.0:
+                            if (now - started_at) >= 30.0:
+                                entry["disconnected_since"] = now
+                        elif (now - disc_since) >= float(max_disconnect_sec):
+                            if stop_ev is not None:
+                                stop_ev.set()
+                            entry["done"] = True
+                            entry["failures"] = int(entry.get("failures", 0)) + 1
+                            entry["retry_after"] = now + min(30.0, 2.0 ** min(entry["failures"], 5))
+                            to_close.append(gw)
+                            restarted.append(slot_id)
+                elif (now - started_at) >= float(max_disconnect_sec):
+                    if stop_ev is not None:
+                        stop_ev.set()
+                    entry["done"] = True
+                    entry["failures"] = int(entry.get("failures", 0)) + 1
+                    entry["retry_after"] = now + min(30.0, 2.0 ** min(entry["failures"], 5))
+                    restarted.append(slot_id)
+
+        for gw in to_close:
+            try:
+                gw.close()
+            except Exception:
+                pass
+        if restarted and self._wake_event is not None:
+            self._wake_event.set()
+        return restarted
 
     def stop_all(self):
         with self._lock:
@@ -581,11 +644,17 @@ def main_worker():
     web_server.start_server(http_port=http_port, ws_port=ws_port, open_browser=not is_cloud)
 
     # 2. Read Configuration & Reconcile Live User Token Slots
-    manager = TokenRuntimeManager(runner=start_instance, on_status_change=_publish_accounts)
+    manager = TokenRuntimeManager(runner=start_instance, on_status_change=_publish_accounts, wake_event=wake_event)
     manager_ref[0] = manager
     web_server.set_config_change_callback(lambda _cfg: wake_event.set())
     web_server.set_presence_update_callback(manager.update_presence)
     web_server.set_gateway_search_callback(manager.search_guild_members)
+
+    import awake_engine
+    awake_engine.AWAKE_MANAGER.attach_broadcast(
+        lambda snap: web_server._broadcast(json.dumps({"type": "awake_status", "data": snap}))
+    )
+    awake_engine.AWAKE_MANAGER.start(runtime_manager=manager)
 
     def _handle_sig(_signum, _frame):
         shutdown_event.set()
@@ -644,6 +713,10 @@ def main_worker():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            awake_engine.AWAKE_MANAGER.stop()
+        except Exception:
+            pass
         web_server.set_gateway_search_callback(None)
         web_server.set_presence_update_callback(None)
         manager.stop_all()

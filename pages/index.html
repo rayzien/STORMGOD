@@ -218,6 +218,18 @@
                 <p class="hero-eyebrow">◈ Dashboard — Overview</p>
                 <h1 class="hero-h1" style="margin-bottom:0;">STORM GOD<br><em>ENGINE</em></h1>
                 <p id="hero-active-user" style="font-family:'Space Grotesk',sans-serif; font-size:13px; color:var(--c2); margin-top:14px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase;">Active Listener: Loading...</p>
+
+                <!-- Always-Awake Live Status Bar -->
+                <div id="home-awake-panel" style="margin-top:16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; background:rgba(8,8,10,0.42); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); border:1px solid rgba(255,255,255,0.12); padding:10px 14px; max-width:520px;">
+                    <div style="min-width:190px; flex:1;">
+                        <div id="home-awake-badge" style="font-family:'Space Grotesk',sans-serif; font-size:11px; font-weight:700; letter-spacing:0.12em; color:var(--c2); text-transform:uppercase;">AWAKE: LOADING...</div>
+                        <div id="home-awake-meta" style="font-family:monospace; font-size:11px; color:rgba(255,255,255,0.65); margin-top:3px; overflow-wrap:anywhere;">Target: auto | Pings: 0 | Watchdog: 0</div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:10px;">
+                        <button type="button" class="btn btn-secondary" style="padding:6px 12px; font-size:11px;" onclick="pingAwakeNow()">PING NOW</button>
+                        <div class="toggle-switch active" id="homeAwakeSwitch" onclick="toggleHomeAwake()" title="Toggle Always-Awake System"></div>
+                    </div>
+                </div>
             </div>
 
             <!-- AFK System & Custom Phrases Panel (Supabase-synced) -->
@@ -425,7 +437,7 @@
     <!-- Sidebar Menu Placeholder -->
     <div id="sidebar-placeholder"></div>
 
-    <script src="/common/common.js?v=10"></script>
+    <script src="/common/common.js?v=11"></script>
     <script src="/common/navigationbar.js?v=7"></script>
     <script src="/common/menue.js?v=6"></script>
 </body>

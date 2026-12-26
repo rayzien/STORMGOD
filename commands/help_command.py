@@ -21,7 +21,9 @@ COMMANDS_DOC = {
             "prefix": ("Change system command prefix.", ".prefix [char]"),
             "say": ("Send a custom message to the current channel.", ".say [text]"),
             "cid": ("Display the current channel ID.", ".cid"),
-            "uid": ("Get user ID of yourself or a mentioned user.", ".uid [@user]")
+            "uid": ("Get user ID of yourself or a mentioned user.", ".uid [@user]"),
+            "awake": ("Control Always-Awake keep-alive pings & watchdog.", ".awake [status | on | off | ping | url <url> | interval <sec>]"),
+            "search": ("Search the web for reference summaries & links.", ".search <query> [page]")
         }
     },
     "farm": {

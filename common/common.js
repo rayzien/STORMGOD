@@ -396,6 +396,8 @@ function _handleLiveFrame(frame) {
         updateSentRepliesUI(frame.data);
     } else if (frame.type === 'activity') {
         updateActivityFeedUI(frame.data);
+    } else if (frame.type === 'awake_status') {
+        updateAwakeUI(frame.data);
     }
 }
 
@@ -419,6 +421,7 @@ function _startPollingFallback() {
             if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
             if (snap.sent_replies) _handleLiveFrame({ type: 'sent_replies', data: snap.sent_replies });
             if (snap.activity) _handleLiveFrame({ type: 'activity', data: snap.activity });
+            if (snap.awake) _handleLiveFrame({ type: 'awake_status', data: snap.awake });
         } catch (_) {
             _setNetStatus(false, 'Reconnecting...');
         }
@@ -504,6 +507,7 @@ async function connectWebSocket() {
             if (snap.cmd_activity) _handleLiveFrame({ type: 'cmd_activity', data: snap.cmd_activity });
             if (snap.sent_replies) _handleLiveFrame({ type: 'sent_replies', data: snap.sent_replies });
             if (snap.activity) _handleLiveFrame({ type: 'activity', data: snap.activity });
+            if (snap.awake) _handleLiveFrame({ type: 'awake_status', data: snap.awake });
         }
     } catch (_) {
         _connectSSEFallback();
@@ -808,6 +812,10 @@ document.addEventListener('DOMContentLoaded', () => {
         .then(r => r.ok ? r.json() : null)
         .then(d => { if (d && Array.isArray(d.items)) updateActivityFeedUI(d.items); })
         .catch(() => {});
+    fetch('/api/awake')
+        .then(r => r.ok ? r.json() : null)
+        .then(d => { if (d) updateAwakeUI(d); })
+        .catch(() => {});
     loadCogsSummary();
     loadAfkPanel();
 });
@@ -845,6 +853,147 @@ async function clearHomeSentReplies() {
         updateSentRepliesUI([]);
         showToast('CLEARED', 'Sent replies log cleared.');
     } catch (_) {}
+}
+
+let _lastAwakeState = null;
+
+function updateAwakeUI(data) {
+    if (!data) return;
+    _lastAwakeState = data;
+    const enabled = Boolean(data.enabled);
+    const sw = document.getElementById('homeAwakeSwitch');
+    if (sw) sw.className = 'toggle-switch' + (enabled ? ' active' : '');
+    const sSw = document.getElementById('settingsAwakeSwitch');
+    if (sSw) sSw.className = 'toggle-switch' + (enabled ? ' active' : '');
+    const sleepSw = document.getElementById('settingsAwakeSleepSwitch');
+    if (sleepSw) sleepSw.className = 'toggle-switch' + (data.prevent_sleep ? ' active' : '');
+
+    const badge = document.getElementById('home-awake-badge');
+    if (badge) {
+        badge.textContent = enabled
+            ? `AWAKE: ACTIVE (${Number(data.interval_sec || 480)}S)`
+            : 'AWAKE: PAUSED';
+        badge.style.color = enabled ? '#00e676' : 'var(--c1)';
+    }
+
+    const pingStat = data.last_ping_ok === true
+        ? `OK ${data.last_ping_status || 200} (${Number(data.last_ping_latency_ms || 0)}ms)`
+        : (data.last_ping_error ? `ERR` : 'idle');
+    const targetTxt = data.resolved_target_url || '(awaiting public host)';
+    const meta = document.getElementById('home-awake-meta');
+    if (meta) {
+        meta.textContent = `Target: ${targetTxt} | Pings: ${Number(data.ping_count || 0)} (${pingStat}) | Watchdog: ${Number(data.gateway_checks || 0)}/${Number(data.gateway_restarts || 0)}`;
+    }
+
+    const urlIn = document.getElementById('awake_keep_alive_url');
+    if (urlIn && document.activeElement !== urlIn) {
+        urlIn.value = data.keep_alive_url || '';
+    }
+    const intIn = document.getElementById('awake_interval_sec');
+    if (intIn && document.activeElement !== intIn) {
+        intIn.value = Number(data.interval_sec || 480);
+    }
+    const tel = document.getElementById('settings-awake-telemetry');
+    if (tel) {
+        const dbStat = data.last_db_ok === true ? `OK @ ${data.last_db_ping_at || '-'}` : (data.last_db_error || 'idle');
+        tel.innerHTML =
+            `Resolved Target: <strong>${_escapeHtml(targetTxt)}</strong><br>` +
+            `HTTP Pings: <strong>${Number(data.ping_count || 0)}</strong> (Fails: ${Number(data.ping_fail_count || 0)}) &middot; Last: ${_escapeHtml(pingStat)} ${data.last_ping_at ? '@ ' + _escapeHtml(data.last_ping_at) : ''}<br>` +
+            `Gateway Watchdog: <strong>${Number(data.gateway_checks || 0)}</strong> checks / <strong>${Number(data.gateway_restarts || 0)}</strong> restarts &middot; Supabase: ${_escapeHtml(dbStat)}`;
+    }
+}
+
+async function toggleHomeAwake() {
+    const next = !(_lastAwakeState ? _lastAwakeState.enabled : true);
+    try {
+        const r = await fetch('/api/awake', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ awake_enabled: next }),
+        });
+        const d = await r.json();
+        if (!r.ok) {
+            showToast('AWAKE ERROR', d.error || 'Failed to update Always-Awake.');
+            return;
+        }
+        if (d.awake) {
+            updateAwakeUI(d.awake);
+            showToast('AWAKE SYSTEM', next ? 'Always-Awake enabled.' : 'Always-Awake paused.');
+        }
+    } catch (e) {
+        showToast('AWAKE ERROR', String(e));
+    }
+}
+
+async function toggleSettingsAwake() {
+    await toggleHomeAwake();
+}
+
+async function toggleSettingsAwakeSleep() {
+    const next = !(_lastAwakeState && _lastAwakeState.prevent_sleep);
+    try {
+        const r = await fetch('/api/awake', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ awake_prevent_sleep: next }),
+        });
+        const d = await r.json();
+        if (!r.ok) {
+            showToast('OS SLEEP ERROR', d.error || 'Failed to update sleep lock.');
+            return;
+        }
+        if (d.awake) {
+            updateAwakeUI(d.awake);
+            showToast('OS SLEEP LOCK', next ? 'Local OS sleep lock enabled.' : 'Local OS sleep lock disabled.');
+        }
+    } catch (e) {
+        showToast('OS SLEEP ERROR', String(e));
+    }
+}
+
+async function saveSettingsAwake() {
+    const urlIn = document.getElementById('awake_keep_alive_url');
+    const intIn = document.getElementById('awake_interval_sec');
+    const payload = {
+        keep_alive_url: urlIn ? urlIn.value.trim() : '',
+        awake_interval_sec: intIn ? Number(intIn.value || 480) : 480,
+    };
+    try {
+        const r = await fetch('/api/awake', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const d = await r.json();
+        if (!r.ok) {
+            showToast('INVALID URL', d.error || 'Failed to save Awake config.');
+            return;
+        }
+        if (d.awake) updateAwakeUI(d.awake);
+        showToast('AWAKE SAVED', 'Always-Awake settings persisted.');
+    } catch (e) {
+        showToast('ERROR', String(e));
+    }
+}
+
+async function pingAwakeNow(actionName = 'ping') {
+    try {
+        const r = await fetch('/api/awake', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: actionName }),
+        });
+        const d = await r.json();
+        if (!r.ok) {
+            showToast('PING ERROR', d.error || `HTTP ${r.status}`);
+            return;
+        }
+        if (d.awake) updateAwakeUI(d.awake);
+        const p = d.ping || {};
+        showToast('AWAKE PING', p.ok ? `HTTP ${p.status_code} (${p.latency_ms}ms)` : (p.error || d.error || 'No public URL configured yet'));
+    } catch (e) {
+        showToast('PING ERROR', String(e));
+    }
 }
 
 function updateActivityFeedUI(items) {

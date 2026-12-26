@@ -106,7 +106,6 @@ _loop = None
 _CONFIG_CHANGE_CALLBACK = None
 _PRESENCE_UPDATE_CALLBACK = None
 _GATEWAY_SEARCH_CALLBACK = None
-_DISCORD_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 _VALID_PRESENCE_STATUSES = ("online", "idle", "dnd", "invisible")
 
 
@@ -149,14 +148,17 @@ def _notify_presence_update(token, status, custom_text, emoji=""):
 def _normalize_config_updates(data):
     cleaned = {}
     for k, v in (data or {}).items():
-        if isinstance(k, str) and k.endswith("_configured"):
+        if not isinstance(k, str):
             continue
-        if is_token_key(k):
-            cleaned[k] = normalize_token(v if isinstance(v, str) else "")
+        clean_k = k.replace("\r", "").replace("\n", "").strip()
+        if not clean_k or clean_k.endswith("_configured"):
+            continue
+        if is_token_key(clean_k):
+            cleaned[clean_k] = normalize_token(v if isinstance(v, str) else "")
         elif isinstance(v, (dict, list)):
-            cleaned[k] = json.dumps(v)
+            cleaned[clean_k] = json.dumps(v)
         else:
-            cleaned[k] = v
+            cleaned[clean_k] = v
     return cleaned
 
 
@@ -241,7 +243,28 @@ def _redact_config_for_client(cfg):
 
 
 def _discord_headers(token):
-    return {"Authorization": token, "User-Agent": _DISCORD_UA}
+    return utils.discord_api_headers(token)
+
+
+def _parse_bool_val(val):
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("true", "1", "yes", "on")
+
+
+def _validate_keep_alive_updates(updates):
+    if not isinstance(updates, dict) or "keep_alive_url" not in updates:
+        return True, ""
+    raw_url = str(updates.get("keep_alive_url") or "").strip()
+    if not raw_url:
+        updates["keep_alive_url"] = ""
+        return True, ""
+    import awake_engine
+    norm_url = awake_engine._normalize_health_url(raw_url)
+    if not awake_engine.is_safe_public_url(norm_url):
+        return False, "Invalid or unsafe keep_alive_url (public http/https required)."
+    updates["keep_alive_url"] = norm_url
+    return True, ""
 
 
 def _format_discord_error(resp):
@@ -572,6 +595,14 @@ def _broadcast(message):
             pass
 
 
+def _get_awake_snapshot():
+    try:
+        import awake_engine
+        return awake_engine.AWAKE_MANAGER.status_snapshot()
+    except Exception as e:
+        return {"enabled": False, "running": False, "error": str(e)}
+
+
 def _build_state_snapshot():
     cfg = _redact_config_for_client(read_config())
     return {
@@ -584,6 +615,7 @@ def _build_state_snapshot():
         "cmd_activity": get_cmd_activity(),
         "sent_replies": get_sent_replies(limit=40),
         "activity": get_activity_feed(limit=40),
+        "awake": _get_awake_snapshot(),
         "ws_port": _ACTIVE_WS_PORT,
     }
 
@@ -627,6 +659,7 @@ async def _ws_handler(websocket):
         await websocket.send(json.dumps({"type": "cmd_activity", "data": get_cmd_activity()}))
         await websocket.send(json.dumps({"type": "sent_replies", "data": get_sent_replies(limit=40)}))
         await websocket.send(json.dumps({"type": "activity", "data": get_activity_feed(limit=40)}))
+        await websocket.send(json.dumps({"type": "awake_status", "data": _get_awake_snapshot()}))
 
         async for message in websocket:
             try:
@@ -640,6 +673,10 @@ async def _ws_handler(websocket):
                     if not isinstance(raw_updates, dict):
                         continue
                     updates = _normalize_config_updates(raw_updates)
+                    ok_url, url_err = _validate_keep_alive_updates(updates)
+                    if not ok_url:
+                        add_log(f"Rejected unsafe keep_alive_url via WS: {url_err}")
+                        continue
                     write_config(updates)
                     if any(is_token_key(k) for k in updates):
                         _invalidate_discord_cache()
@@ -757,6 +794,32 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
+    def _observe_public_host(self):
+        try:
+            # Never learn public URL from unauthenticated requests or when DASHBOARD_PASSWORD is unset.
+            if not (os.environ.get("DASHBOARD_PASSWORD") or "").strip():
+                return
+            if not self._is_dashboard_authorized():
+                return
+            trust_proxy = (
+                os.environ.get("RENDER", "").strip().lower() == "true"
+                or os.environ.get("TRUST_PROXY_HEADERS", "").strip() == "1"
+            )
+            host_hdr = (
+                (self.headers.get("X-Forwarded-Host") if trust_proxy else None)
+                or self.headers.get("Host")
+                or ""
+            ).split(",", 1)[0].strip()
+            proto_hdr = (
+                (self.headers.get("X-Forwarded-Proto") if trust_proxy else None)
+                or "https"
+            ).split(",", 1)[0].strip().lower()
+            if host_hdr:
+                import awake_engine
+                awake_engine.AWAKE_MANAGER.observe_request_host(host_hdr, scheme=proto_hdr or "https")
+        except Exception:
+            pass
+
     def do_HEAD(self):
         req_path = self._clean_path()
         if req_path == "/healthz":
@@ -768,6 +831,7 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
         if not self._check_dashboard_auth():
             return
+        self._observe_public_host()
         if req_path in ("/", "/index.html"):
             if os.path.exists(INDEX_FILE):
                 self.send_response(200)
@@ -792,16 +856,24 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             if (os.environ.get("DASHBOARD_PASSWORD") or "").strip():
                 body = {"status": "ok"}
             else:
+                awake_snap = _get_awake_snapshot()
                 body = {
                     "status": "ok",
                     "accounts": ACCOUNTS_STATE,
                     "media": get_media_stats(),
+                    "awake": {
+                        "enabled": awake_snap.get("enabled"),
+                        "ping_count": awake_snap.get("ping_count", 0),
+                        "last_ping_ok": awake_snap.get("last_ping_ok"),
+                        "gateway_restarts": awake_snap.get("gateway_restarts", 0),
+                    },
                 }
             self.wfile.write(json.dumps(body).encode("utf-8"))
             return
 
         if not self._check_dashboard_auth():
             return
+        self._observe_public_host()
 
         if req_path == "/api/state":
             self.send_response(200)
@@ -834,6 +906,7 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                     {"type": "cmd_activity", "data": snap["cmd_activity"]},
                     {"type": "sent_replies", "data": snap["sent_replies"]},
                     {"type": "activity", "data": snap["activity"]},
+                    {"type": "awake_status", "data": snap["awake"]},
                 ]
                 for frame in init_frames:
                     payload = f"data: {json.dumps(frame)}\n\n".encode("utf-8")
@@ -1055,6 +1128,10 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(200, {"ok": True, "items": get_activity_feed(limit=60)})
             return
 
+        if self.path.startswith("/api/awake"):
+            self._send_json(200, _get_awake_snapshot())
+            return
+
         if self.path.startswith("/api/vc"):
             qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             tok = _resolve_request_token(qs, fallback_to_saved=False) or None
@@ -1207,7 +1284,7 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 import requests
                 r = requests.get(
                     "https://discord.com/api/v9/users/@me/guilds",
-                    headers={"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                    headers=_discord_headers(token),
                     timeout=8,
                 )
                 if r.status_code == 200:
@@ -1236,7 +1313,7 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 import requests
                 r = requests.get(
                     f"https://discord.com/api/v9/guilds/{guild_id}/channels",
-                    headers={"Authorization": token, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                    headers=_discord_headers(token),
                     timeout=8,
                 )
                 if r.status_code == 200:
@@ -1464,6 +1541,69 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_header("Content-type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
+            return
+
+        if self.path.startswith("/api/awake"):
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            try:
+                import awake_engine
+                mgr = awake_engine.AWAKE_MANAGER
+                updates = {}
+                if "awake_enabled" in data:
+                    updates["awake_enabled"] = "true" if _parse_bool_val(data["awake_enabled"]) else "false"
+                if "awake_prevent_sleep" in data:
+                    updates["awake_prevent_sleep"] = "true" if _parse_bool_val(data["awake_prevent_sleep"]) else "false"
+                if "awake_interval_sec" in data:
+                    clamped = awake_engine._clamp_interval(data.get("awake_interval_sec"))
+                    updates["awake_interval_sec"] = str(clamped)
+                if "keep_alive_url" in data:
+                    raw_url = str(data.get("keep_alive_url") or "").strip()
+                    if raw_url:
+                        norm_url = awake_engine._normalize_health_url(raw_url)
+                        if not awake_engine.is_safe_public_url(norm_url):
+                            self._send_json(400, {"ok": False, "error": "Invalid or unsafe keep_alive_url (public http/https required)."})
+                            return
+                        updates["keep_alive_url"] = norm_url
+                    else:
+                        updates["keep_alive_url"] = ""
+
+                if updates:
+                    write_config(updates)
+                    mgr.trigger_wake_cycle()
+                    safe_cfg = _redact_config_for_client(read_config())
+                    _broadcast(json.dumps({"type": "config", "data": safe_cfg}))
+
+                action = str(data.get("action") or "").strip().lower()
+                ping_res = None
+                db_res = None
+                gw_restarted = None
+                if action in ("ping", "ping_http", "ping_all"):
+                    ping_res = mgr.ping_http_now()
+                    record_activity(
+                        "AWAKE",
+                        f"HTTP Keep-Alive {'OK' if ping_res.get('ok') else 'Failed'}",
+                        ping_res.get("error") or f"{ping_res.get('status_code')} ({ping_res.get('latency_ms')}ms)",
+                        "DONE" if ping_res.get("ok") else "ERROR",
+                    )
+                if action == "ping_all":
+                    db_res = mgr.ping_supabase_now()
+                if action in ("check_gateway", "ping_all"):
+                    gw_restarted = mgr.check_gateway_health()
+
+                snap = mgr.status_snapshot()
+                _broadcast(json.dumps({"type": "awake_status", "data": snap}))
+                self._send_json(200, {
+                    "ok": True,
+                    "awake": snap,
+                    "ping": ping_res,
+                    "supabase": db_res,
+                    "gateway_restarted": gw_restarted,
+                })
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
             return
 
         if self.path.startswith("/api/discord/profile"):
@@ -1815,6 +1955,10 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
             try:
                 data = _normalize_config_updates(raw_json)
+                ok_url, url_err = _validate_keep_alive_updates(data)
+                if not ok_url:
+                    self._send_json(400, {"error": url_err})
+                    return
                 write_config(data)
                 if any(is_token_key(k) for k in data):
                     _invalidate_discord_cache()
