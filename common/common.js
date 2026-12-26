@@ -818,6 +818,8 @@ document.addEventListener('DOMContentLoaded', () => {
         .catch(() => {});
     loadCogsSummary();
     loadAfkPanel();
+    loadSettingsCogs();
+    loadProfileVault();
 });
 
 function updateSentRepliesUI(items) {
@@ -1277,10 +1279,16 @@ function _renderFullUserProfileHtml(data, containerId) {
     const conns = Array.isArray(data.connected_accounts) ? data.connected_accounts : [];
     const connsHtml = conns.length
         ? conns.map(c => {
-            const ver = c.verified ? ' ✓' : '';
+            const ver = c.verified ? ' [VERIFIED]' : '';
             return `<span class="sg-tag" style="border-color:rgba(255,255,255,0.22); color:#fff;">${_escapeHtml(String(c.type || 'link').toUpperCase())}: ${_escapeHtml(c.name || '')}${ver}</span>`;
         }).join('')
         : '';
+
+    if (data && data.id) {
+        _cachedUserProfiles[String(data.id)] = data;
+    }
+    const isSavedProf = _profileVaultSaved.has(String(data.id || ''));
+    const isTrackedProf = _profileVaultTracked.has(String(data.id || ''));
 
     return `
         <div style="background:rgba(255,255,255,0.035); border:1px solid rgba(255,255,255,0.16); border-top:2px solid var(--c2); border-radius:4px; overflow:hidden; position:relative;">
@@ -1298,7 +1306,11 @@ function _renderFullUserProfileHtml(data, containerId) {
                             <div style="font-family:'Space Grotesk',sans-serif; font-size:13px; color:var(--c2); font-weight:700; margin-top:2px;">${handle}</div>
                         </div>
                     </div>
-                    <button type="button" class="btn btn-ghost-dark" style="padding:6px 12px; font-size:11px;" data-copy="${uid}" onclick="copyTextValue(this.dataset.copy, this)">COPY ID: ${uid}</button>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <button type="button" class="btn ${isSavedProf ? '' : 'btn-secondary'}" style="padding:6px 12px; font-size:11px;" onclick="saveUserProfileAction('${uid}', this)">${isSavedProf ? 'SAVED PROFILE' : 'SAVE PROFILE'}</button>
+                        <button type="button" class="btn ${isTrackedProf ? '' : 'btn-ghost-dark'}" style="padding:6px 12px; font-size:11px; ${isTrackedProf ? 'border-color:#00e676; color:#00e676;' : ''}" onclick="toggleTrackProfileAction('${uid}', this)">${isTrackedProf ? 'TRACKING: ON' : 'TRACK PROFILE'}</button>
+                        <button type="button" class="btn btn-ghost-dark" style="padding:6px 12px; font-size:11px;" data-copy="${uid}" onclick="copyTextValue(this.dataset.copy, this)">COPY ID: ${uid}</button>
+                    </div>
                 </div>
 
                 <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:12px;">
@@ -1372,6 +1384,9 @@ async function loadFullUserProfile(uid, guildId = '', containerId = 'home-suser-
 function _renderUserSearchResults(list, resultsEl, profileTargetId) {
     if (!resultsEl) return;
     resultsEl.innerHTML = list.map((u, idx) => {
+        if (u && u.id) {
+            _cachedUserProfiles[String(u.id)] = Object.assign({}, _cachedUserProfiles[String(u.id)] || {}, u);
+        }
         const display = u.global_name || u.username || 'Unknown';
         const safeId = _escapeHtml(u.id);
         const defaultAv = getDefaultDiscordAvatar(u.id);
@@ -1380,6 +1395,8 @@ function _renderUserSearchResults(list, resultsEl, profileTargetId) {
         const servers = Array.isArray(u.servers) ? u.servers : [];
         const firstRealGuild = servers.find(s => /^\d+$/.test(String(s.id || '')));
         const guildHint = firstRealGuild ? String(firstRealGuild.id) : '';
+        const isSaved = _profileVaultSaved.has(String(u.id || ''));
+        const isTracked = _profileVaultTracked.has(String(u.id || ''));
         const serversHtml = servers.map(s => {
             const nick = s.nick ? ` · nick: ${_escapeHtml(s.nick)}` : '';
             const idTag = /^\d+$/.test(String(s.id || '')) ? ` [${_escapeHtml(s.id)}]` : '';
@@ -1401,6 +1418,8 @@ function _renderUserSearchResults(list, resultsEl, profileTargetId) {
                     </div>
                     <div style="display:flex; gap:6px; flex-wrap:wrap;">
                         <button type="button" class="btn btn-secondary" style="padding:5px 12px; font-size:11px;" onclick="loadFullUserProfile('${safeId}', '${_escapeHtml(guildHint)}', '${_escapeHtml(profileTargetId)}', this)">FULL PROFILE</button>
+                        <button type="button" class="btn btn-ghost-dark" style="padding:5px 10px; font-size:11px;" onclick="saveUserProfileAction('${safeId}', this)">${isSaved ? 'SAVED PROFILE' : 'SAVE PROFILE'}</button>
+                        <button type="button" class="btn btn-ghost-dark" style="padding:5px 10px; font-size:11px; ${isTracked ? 'border-color:#00e676; color:#00e676;' : ''}" onclick="toggleTrackProfileAction('${safeId}', this)">${isTracked ? 'TRACKING: ON' : 'TRACK PROFILE'}</button>
                         <button type="button" class="btn btn-ghost-dark" style="padding:5px 10px; font-size:11px;" data-copy="${safeId}" onclick="copyTextValue(this.dataset.copy, this)">COPY ID</button>
                     </div>
                 </div>
@@ -1769,6 +1788,38 @@ function renderConfigToInputs() {
     setVal('spam_count', localConfig.spam_count || '0');
     setVal('spam_delay', localConfig.spam_delay || '15.0');
 
+    setVal('osint_http_timeout', localConfig.osint_http_timeout || '10');
+    setVal('osint_user_agent', localConfig.osint_user_agent || 'STORMGOD-Module/1.0');
+    setVal('text_ascii_width', localConfig.text_ascii_width || '44');
+    setVal('lookup_currency', localConfig.lookup_currency || 'usd');
+    setVal('lookup_temp_unit', localConfig.lookup_temp_unit || 'c');
+    setVal('lookup_default_tz', localConfig.lookup_default_tz || 'UTC');
+    setVal('rp_default_type', localConfig.rp_default_type || 'playing');
+    setVal('rp_default_text', localConfig.rp_default_text || '');
+    setVal('rp_stream_url', localConfig.rp_stream_url || '');
+    setVal('profile_avatar_size', localConfig.profile_avatar_size || '1024');
+    setVal('translate_target_lang', localConfig.translate_target_lang || 'en');
+    setVal('translate_auto_channels', localConfig.translate_auto_channels || '');
+    setVal('macros_json', localConfig.macros_json || '');
+    setVal('autoreact_json', localConfig.autoreact_json || '');
+    setVal('stt_api_url', localConfig.stt_api_url || '');
+    setVal('recon_watch_vc_ids', localConfig.recon_watch_vc_ids || '');
+    setVal('recon_watch_act_ids', localConfig.recon_watch_act_ids || '');
+    setVal('prod_notes_channel', localConfig.prod_notes_channel || '');
+    setVal('prod_pomo_minutes', localConfig.prod_pomo_minutes || '25');
+
+    const syncOptSw = (id, key, defVal) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const raw = localConfig[key];
+        const active = raw === undefined || raw === '' ? Boolean(defVal) : String(raw).toLowerCase() !== 'false';
+        el.className = 'toggle-switch' + (active ? ' active' : '');
+    };
+    syncOptSw('osintHistorySwitch', 'osint_track_history', true);
+    syncOptSw('macrosExpandSwitch', 'macros_auto_expand', true);
+    syncOptSw('typingHideSwitch', 'typing_hide_all', false);
+    syncOptSw('prodCodeRunSwitch', 'prod_allow_code_run', true);
+
     const activeUserEl = document.getElementById('hero-active-user');
     if (activeUserEl) {
         let targets = localConfig.target_channel || "Global Config";
@@ -2104,6 +2155,22 @@ function saveCredentialsSettings() {
     if (spamCustom !== null) patch.spam_custom_message = spamCustom;
     if (spamCount !== null) patch.spam_count = spamCount;
     if (spamDelay !== null) patch.spam_delay = spamDelay;
+
+    const extraKeys = [
+        'osint_http_timeout', 'osint_user_agent', 'text_ascii_width',
+        'lookup_currency', 'lookup_temp_unit', 'lookup_default_tz',
+        'rp_default_type', 'rp_default_text', 'rp_stream_url',
+        'profile_avatar_size', 'translate_target_lang', 'translate_auto_channels',
+        'macros_json', 'autoreact_json', 'stt_api_url', 'stt_api_key',
+        'recon_watch_vc_ids', 'recon_watch_act_ids', 'prod_notes_channel', 'prod_pomo_minutes'
+    ];
+    for (const ek of extraKeys) {
+        const val = getVal(ek);
+        if (val !== null) {
+            if (ek === 'stt_api_key' && val === '') continue;
+            patch[ek] = val;
+        }
+    }
 
     Object.assign(localConfig, patch);
     pushConfig(patch).then(ok => {
@@ -3153,10 +3220,11 @@ window.addEventListener('load', () => {
     setTimeout(refreshNavAccountWidget, 250);
 
     // Attach dynamic form listeners if present
-    document.querySelectorAll('input[type="text"], input[type="password"], select').forEach(input => {
+    document.querySelectorAll('input[type="text"], input[type="password"], input[type="url"], input[type="number"], select, textarea').forEach(input => {
         input.addEventListener('change', () => {
             const id = input.id;
-            if (id && !id.startsWith('react') && id !== 'searchPokemon' && !id.startsWith('edit_') && !input.closest('#profiles-container') && !input.closest('#afk-hero-box') && !input.closest('#home-suser-section')) {
+            if (id && !id.startsWith('react') && !id.startsWith('awake_') && id !== 'settings-search-input' && id !== 'searchPokemon' && !id.startsWith('edit_') && !input.closest('#profiles-container') && !input.closest('#afk-hero-box') && !input.closest('#home-suser-section')) {
+                if (id === 'stt_api_key' && !input.value.trim()) return;
                 localConfig[id] = input.value;
                 pushConfig({ [id]: input.value });
             }
@@ -3168,6 +3236,293 @@ window.addEventListener('load', () => {
     const filterSelect = document.getElementById('filterPokemon');
     if (filterSelect) filterSelect.addEventListener('change', renderCatchesGallery);
 });
+
+// ── SETTINGS SEARCH, PER-COG TOGGLES & OSINT CATEGORY ────────────────────────
+const _COG_CATEGORIES = {
+    core: ['extract', 'saved', 'likes', 'suser'],
+    modular: ['c-text-tools', 'c-lookups', 'c-presence', 'c-profile-tools', 'c-macros', 'c-chat-utils', 'c-recon', 'c-productivity'],
+    osint: ['c-osint-discord', 'c-osint-network', 'c-osint-identity', 'c-osint-media'],
+};
+
+function filterSettingsModules() {
+    const inp = document.getElementById('settings-search-input');
+    const stat = document.getElementById('settings-search-status');
+    const q = String((inp && inp.value) || '').trim().toLowerCase();
+    const cards = document.querySelectorAll('.sg-setting-card');
+    let visibleCards = 0;
+    cards.forEach(card => {
+        const cardHay = String(card.dataset.search || card.textContent || '').toLowerCase();
+        const rows = card.querySelectorAll('.sg-search-row');
+        if (!q) {
+            card.style.display = '';
+            rows.forEach(r => { r.style.display = 'flex'; if (r.classList.contains('form-group')) r.style.display = 'block'; });
+            visibleCards++;
+            return;
+        }
+        let rowHits = 0;
+        rows.forEach(r => {
+            const rh = String(r.dataset.search || r.textContent || '').toLowerCase();
+            const show = rh.includes(q) || cardHay.includes(q);
+            r.style.display = show ? (r.classList.contains('row-switch') ? 'flex' : 'block') : 'none';
+            if (rh.includes(q)) rowHits++;
+        });
+        const cardMatch = cardHay.includes(q) || rowHits > 0;
+        card.style.display = cardMatch ? '' : 'none';
+        if (cardMatch) visibleCards++;
+    });
+    if (stat) {
+        stat.textContent = q
+            ? `Filtered by "${q}": showing ${visibleCards} / ${cards.length} settings card(s)`
+            : `Showing all ${cards.length} settings sections and cog toggles`;
+    }
+}
+
+function clearSettingsSearch() {
+    const inp = document.getElementById('settings-search-input');
+    if (inp) {
+        inp.value = '';
+        filterSettingsModules();
+        inp.focus();
+    }
+}
+
+async function toggleSettingBool(cfgKey, switchId, defaultOn = true) {
+    const sw = document.getElementById(switchId);
+    const curRaw = localConfig ? localConfig[cfgKey] : undefined;
+    const isCurrentlyOn = curRaw === undefined || curRaw === '' ? Boolean(defaultOn) : String(curRaw).toLowerCase() !== 'false';
+    const nextVal = isCurrentlyOn ? 'false' : 'true';
+    localConfig[cfgKey] = nextVal;
+    if (sw) sw.className = 'toggle-switch' + (nextVal === 'true' ? ' active' : '');
+    playSound(nextVal === 'true' ? 'toggle-on' : 'toggle-off');
+    const ok = await pushConfig({ [cfgKey]: nextVal });
+    showToast(ok ? 'SETTINGS' : 'ERROR', ok ? `Updated ${cfgKey} = ${nextVal}.` : `Failed to update ${cfgKey}.`);
+}
+
+function _applyCogsSummaryToSettings(data) {
+    const cogs = Array.isArray(data && data.cogs) ? data.cogs : [];
+    const statusMap = {};
+    cogs.forEach(c => {
+        statusMap[String(c.name || '').toLowerCase()] = String(c.status || '').toUpperCase();
+        const sw = document.getElementById(`cogSwitch-${c.name}`);
+        if (sw) {
+            sw.className = 'toggle-switch' + (c.status === 'LOADED' ? ' active' : '');
+        }
+    });
+    Object.entries(_COG_CATEGORIES).forEach(([cat, names]) => {
+        const catSw = document.getElementById(`catSwitch-${cat}`);
+        if (!catSw) return;
+        const known = names.filter(n => n in statusMap);
+        if (!known.length) return;
+        const anyOn = known.some(n => statusMap[n] === 'LOADED');
+        catSw.className = 'toggle-switch' + (anyOn ? ' active' : '');
+    });
+}
+
+async function loadSettingsCogs() {
+    try {
+        const r = await fetch('/api/cogs');
+        if (!r.ok) return;
+        const d = await r.json();
+        _applyCogsSummaryToSettings(d);
+    } catch (_) {}
+}
+
+async function toggleSingleCog(cogName) {
+    const sw = document.getElementById(`cogSwitch-${cogName}`);
+    const currentlyActive = sw ? sw.classList.contains('active') : true;
+    const action = currentlyActive ? 'disable' : 'enable';
+    playSound(action === 'enable' ? 'toggle-on' : 'toggle-off');
+    try {
+        const r = await fetch('/api/cogs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, name: cogName }),
+        });
+        const d = await r.json();
+        if (d && d.summary) _applyCogsSummaryToSettings(d.summary);
+        loadCogsSummary();
+        showToast(d.ok ? 'COG MODULE' : 'COG NOTICE', d.message || d.error || `${cogName} ${action}d.`);
+    } catch (e) {
+        showToast('ERROR', String(e));
+    }
+}
+
+async function toggleCogCategory(categoryName) {
+    const catSw = document.getElementById(`catSwitch-${categoryName}`);
+    const currentlyActive = catSw ? catSw.classList.contains('active') : true;
+    const action = currentlyActive ? 'disable_category' : 'enable_category';
+    const names = _COG_CATEGORIES[categoryName] || [];
+    playSound(action === 'enable_category' ? 'toggle-on' : 'toggle-off');
+    try {
+        const r = await fetch('/api/cogs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, category: categoryName, names }),
+        });
+        const d = await r.json();
+        if (d && d.summary) _applyCogsSummaryToSettings(d.summary);
+        loadCogsSummary();
+        showToast(d.ok ? 'COG CATEGORY' : 'COG NOTICE', d.message || d.error || `${categoryName} updated.`);
+    } catch (e) {
+        showToast('ERROR', String(e));
+    }
+}
+
+// ── SAVE PROFILE & TRACK PROFILE VAULT ─────────────────────────────────────
+const _cachedUserProfiles = {};
+const _profileVaultSaved = new Set();
+const _profileVaultTracked = new Set();
+
+async function loadProfileVault() {
+    try {
+        const r = await fetch('/api/profiles/vault');
+        if (!r.ok) return;
+        const d = await r.json();
+        if (!d || !d.ok) return;
+        _profileVaultSaved.clear();
+        _profileVaultTracked.clear();
+        (d.saved || []).forEach(p => _profileVaultSaved.add(String(p.user_id || '')));
+        (d.tracked || []).forEach(p => { if (Number(p.enabled) === 1) _profileVaultTracked.add(String(p.user_id || '')); });
+        renderProfilesVaultUI(d);
+    } catch (_) {}
+}
+
+function renderProfilesVaultUI(vault) {
+    const box = document.getElementById('profiles-vault-container');
+    if (!box) return;
+    const saved = Array.isArray(vault && vault.saved) ? vault.saved : [];
+    const tracked = Array.isArray(vault && vault.tracked) ? vault.tracked : [];
+    const changes = Array.isArray(vault && vault.changes) ? vault.changes : [];
+
+    const savedHtml = saved.length ? saved.map(p => {
+        const uid = _escapeHtml(p.user_id);
+        const av = _safeHttpsUrl(p.avatar_url) || getDefaultDiscordAvatar(p.user_id);
+        const title = _escapeHtml(p.global_name || p.username || uid);
+        const handle = _escapeHtml(p.username ? `@${p.username}` : uid);
+        const isTracked = _profileVaultTracked.has(String(p.user_id || ''));
+        return `
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding:12px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1); border-left:2px solid var(--c2);">
+                <div style="display:flex; align-items:center; gap:12px; min-width:0;">
+                    <img src="${_escapeHtml(av)}" alt="${title}" style="width:42px; height:42px; border-radius:50%; object-fit:cover; border:1px solid var(--c2);">
+                    <div>
+                        <div style="font-family:'Space Grotesk',sans-serif; font-weight:700; color:#fff; font-size:14px;">${title} <span style="color:var(--c2); font-size:12px;">${handle}</span></div>
+                        <div style="font-family:monospace; font-size:11px; color:rgba(255,255,255,0.5);">ID: ${uid} · Saved: ${_escapeHtml(p.saved_at || '')}</div>
+                    </div>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" class="btn btn-ghost-dark" style="padding:5px 10px; font-size:11px; ${isTracked ? 'border-color:#00e676; color:#00e676;' : ''}" onclick="toggleTrackProfileAction('${uid}', this)">${isTracked ? 'TRACKING: ON' : 'TRACK PROFILE'}</button>
+                    <button type="button" class="btn btn-danger" style="padding:5px 10px; font-size:11px;" onclick="unsaveUserProfileAction('${uid}')">UNSAVE</button>
+                </div>
+            </div>`;
+    }).join('') : '<div style="font-size:12px; color:rgba(255,255,255,0.45);">No saved profiles yet. Search a user on Home and click SAVE PROFILE.</div>';
+
+    const changesHtml = changes.length ? changes.slice(0, 15).map(ch => `
+        <div style="font-family:monospace; font-size:11px; padding:6px 10px; background:rgba(255,255,255,0.02); border-left:2px solid var(--c1); color:rgba(255,255,255,0.78);">
+            [${_escapeHtml(ch.detected_at || '')}] UID ${_escapeHtml(ch.user_id)} · <strong>${_escapeHtml(ch.field)}</strong>: ${_escapeHtml(ch.old_val || '')} -&gt; ${_escapeHtml(ch.new_val || '')}
+        </div>`).join('') : '<div style="font-size:12px; color:rgba(255,255,255,0.42);">No tracked profile changes recorded yet.</div>';
+
+    box.innerHTML = `
+        <div style="font-family:'Space Grotesk',sans-serif; font-size:11px; font-weight:700; letter-spacing:0.12em; color:var(--c2); text-transform:uppercase;">Saved Profiles (${saved.length}) · Active Tracked (${tracked.filter(t => Number(t.enabled) === 1).length})</div>
+        <div style="display:flex; flex-direction:column; gap:8px;">${savedHtml}</div>
+        <div style="font-family:'Space Grotesk',sans-serif; font-size:11px; font-weight:700; letter-spacing:0.12em; color:var(--c1); text-transform:uppercase; margin-top:10px;">Detected Profile Changes Log</div>
+        <div style="display:flex; flex-direction:column; gap:5px;">${changesHtml}</div>`;
+}
+
+async function saveUserProfileAction(uid, btn = null) {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return;
+    const snap = _cachedUserProfiles[cleanUid] || {};
+    const payload = {
+        action: 'save',
+        user_id: cleanUid,
+        username: snap.username || '',
+        global_name: snap.global_name || '',
+        avatar_url: snap.avatar_url || getDefaultDiscordAvatar(cleanUid),
+        banner_url: snap.banner_url || '',
+        bio: snap.bio || '',
+        mutual_guilds: snap.mutual_guilds || snap.servers || [],
+    };
+    try {
+        const r = await fetch('/api/profiles/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const d = await r.json();
+        if (d && d.ok) {
+            _profileVaultSaved.add(cleanUid);
+            if (btn) btn.textContent = 'SAVED PROFILE';
+            showToast('PROFILE SAVED', `Saved profile ${snap.global_name || snap.username || cleanUid} to vault.`);
+            loadProfileVault();
+        } else {
+            showToast('ERROR', (d && d.error) || 'Could not save profile.');
+        }
+    } catch (e) {
+        showToast('ERROR', String(e));
+    }
+}
+
+async function unsaveUserProfileAction(uid) {
+    try {
+        const r = await fetch('/api/profiles/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'delete', user_id: String(uid || '').trim() }),
+        });
+        const d = await r.json();
+        if (d && d.ok) {
+            _profileVaultSaved.delete(String(uid));
+            showToast('PROFILE REMOVED', `Removed ${uid} from saved vault.`);
+            loadProfileVault();
+        }
+    } catch (e) {
+        showToast('ERROR', String(e));
+    }
+}
+
+async function toggleTrackProfileAction(uid, btn = null) {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid) return;
+    const nextTrack = !_profileVaultTracked.has(cleanUid);
+    const snap = _cachedUserProfiles[cleanUid] || {};
+    try {
+        const r = await fetch('/api/profiles/track', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                user_id: cleanUid,
+                track: nextTrack,
+                username: snap.username || '',
+                global_name: snap.global_name || '',
+                avatar_url: snap.avatar_url || '',
+            }),
+        });
+        const d = await r.json();
+        if (d && d.ok) {
+            if (d.tracking) {
+                _profileVaultTracked.add(cleanUid);
+                if (btn) {
+                    btn.textContent = 'TRACKING: ON';
+                    btn.style.borderColor = '#00e676';
+                    btn.style.color = '#00e676';
+                }
+            } else {
+                _profileVaultTracked.delete(cleanUid);
+                if (btn) {
+                    btn.textContent = 'TRACK PROFILE';
+                    btn.style.borderColor = '';
+                    btn.style.color = '';
+                }
+            }
+            showToast('PROFILE TRACKER', `${d.tracking ? 'Started' : 'Stopped'} tracking profile ${cleanUid}.`);
+            loadProfileVault();
+        } else {
+            showToast('ERROR', (d && d.error) || 'Could not update tracking.');
+        }
+    } catch (e) {
+        showToast('ERROR', String(e));
+    }
+}
 
 function bindCursorListeners() {
     const cur = document.getElementById('cursor');

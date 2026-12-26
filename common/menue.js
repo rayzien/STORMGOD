@@ -20,7 +20,7 @@ function renderSidebarMenu() {
                 <ul class="menu-nav">
                     <li><a href="/pages/index.html" onclick="closeMenu()"><span class="sym">◈</span>Home</a></li>
                     <li><a href="/pages/history.html" onclick="closeMenu()"><span class="sym">◉</span>Saved</a></li>
-                    <li><a href="/pages/profiles.html" onclick="closeMenu()"><span class="sym">👥</span>Profiles</a></li>
+                    <li><a href="/pages/profiles.html" onclick="closeMenu()"><span class="sym">◈</span>Profiles</a></li>
                     <li><a href="/pages/settings.html" onclick="closeMenu()"><span class="sym">◫</span>Settings</a></li>
                     <li><a href="/pages/interact.html" onclick="closeMenu()"><span class="sym">◎</span>Interact</a></li>
                     <li><a href="/pages/logs.html" onclick="closeMenu()"><span class="sym">⬡</span>Logs</a></li>

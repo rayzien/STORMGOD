@@ -67,6 +67,8 @@ class CommandEntry:
     aliases: List[str] = field(default_factory=list)
     desc: str = ""
     usage: str = ""
+    owner_only: bool = False
+    category: str = ""
 
 
 class CogRegistry:
@@ -79,7 +81,7 @@ class CogRegistry:
         self.aliases: List[str] = []
         self.hooks: List[tuple] = []
 
-    def register_command(self, name, handler, aliases=None, desc="", usage=""):
+    def register_command(self, name, handler, aliases=None, desc="", usage="", owner_only=False, category=""):
         cmd_name = str(name).strip().lower()
         alias_list = [str(a).strip().lower() for a in (aliases or []) if str(a).strip()]
         entry = CommandEntry(
@@ -89,6 +91,8 @@ class CogRegistry:
             aliases=alias_list,
             desc=desc or f"Command from {self.cog_name} cog.",
             usage=usage or f".{cmd_name}",
+            owner_only=bool(owner_only),
+            category=str(category or "").strip().lower(),
         )
         self._manager._register_command(entry)
         self.commands.append(cmd_name)
@@ -356,6 +360,18 @@ def setup(registry):
             return True, f"Created cogs/{key}.py and loaded it! Try .{key}"
         return False, f"Created cogs/{key}.py, but load failed: {load_msg}"
 
+    def get_command_entry(self, cmd: str) -> Optional[CommandEntry]:
+        self.bootstrap()
+        with self._lock:
+            return self._commands.get((cmd or "").strip().lower())
+
+    def set_category_enabled(self, names: List[str], enabled: bool):
+        results = []
+        for raw_name in (names or []):
+            ok, msg = self.enable_cog(raw_name) if enabled else self.disable_cog(raw_name)
+            results.append({"name": str(raw_name), "ok": bool(ok), "msg": msg})
+        return results
+
     def dispatch_command(self, cmd: str, ctx: CogContext):
         """Returns (found: bool, result)."""
         self.bootstrap()
@@ -393,12 +409,14 @@ def setup(registry):
             disabled = self._get_disabled_set()
             result = []
             for name in self.discover():
+                inferred_cat = "osint" if name.startswith("c-osint-") else ("modular" if name.startswith("c-") else "core")
                 if name in self._loaded:
                     info = self._loaded[name]
                     meta = info["meta"]
                     reg = info["registry"]
                     result.append({
                         "name": name,
+                        "category": str(meta.get("category") or inferred_cat).lower(),
                         "status": "LOADED",
                         "version": meta.get("version", "1.0.0"),
                         "author": meta.get("author", "community"),
@@ -411,6 +429,7 @@ def setup(registry):
                 elif name in disabled:
                     result.append({
                         "name": name,
+                        "category": inferred_cat,
                         "status": "DISABLED",
                         "version": "-",
                         "author": "-",
@@ -423,6 +442,7 @@ def setup(registry):
                 elif name in self._errors:
                     result.append({
                         "name": name,
+                        "category": inferred_cat,
                         "status": "ERROR",
                         "version": "-",
                         "author": "-",
@@ -435,6 +455,7 @@ def setup(registry):
                 else:
                     result.append({
                         "name": name,
+                        "category": inferred_cat,
                         "status": "UNLOADED",
                         "version": "-",
                         "author": "-",
@@ -469,7 +490,7 @@ def setup(registry):
                 cats[name] = {
                     "title": f"COG: {name.upper()}",
                     "tag": f"[{name.upper()}]",
-                    "icon": "🧩",
+                    "icon": "[COG]",
                     "description": meta.get("description", f"Plug-and-play cog ({name})"),
                     "commands": cmds,
                 }

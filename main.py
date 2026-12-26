@@ -526,8 +526,24 @@ def main_worker():
 
             def _on_voice_events(resp):
                 raw = getattr(resp, "raw", None)
-                if isinstance(raw, dict) and raw.get("t") in ("READY", "VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"):
-                    VOICE_MANAGER.ingest_gateway_event(token, raw)
+                if isinstance(raw, dict):
+                    t_ev = raw.get("t")
+                    if t_ev in ("READY", "VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"):
+                        VOICE_MANAGER.ingest_gateway_event(token, raw)
+                    if t_ev in ("PRESENCE_UPDATE", "VOICE_STATE_UPDATE", "GUILD_MEMBER_UPDATE", "USER_UPDATE"):
+                        try:
+                            from cog_manager import get_cog_manager
+                            hook_map = {
+                                "PRESENCE_UPDATE": "on_presence_update",
+                                "VOICE_STATE_UPDATE": "on_voice_state_update",
+                                "GUILD_MEMBER_UPDATE": "on_guild_member_update",
+                                "USER_UPDATE": "on_user_update",
+                            }
+                            d_payload = raw.get("d")
+                            if isinstance(d_payload, dict):
+                                get_cog_manager().emit_hook(hook_map[t_ev], d_payload, bot, token)
+                        except Exception:
+                            pass
 
             def _on_guild_members_chunk(resp):
                 if resp.event.guild_members_chunk and manager_ref[0] is not None:

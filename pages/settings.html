@@ -8,7 +8,7 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png" />
     <meta name="apple-mobile-web-app-title" content="PROJECT STORMGOD" />
     <link rel="manifest" href="/site.webmanifest" />
-    <title>PROJECT STORMGOD v4.0.0 — Pokédex Settings</title>
+    <title>PROJECT STORMGOD v4.0.0 — System Settings</title>
     <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Space+Grotesk:wght@300;400;700&family=Playfair+Display:ital,wght@0,400;0,900;1,400&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/common/style.css?v=2">
 </head>
@@ -19,8 +19,6 @@
         <div class="loader-logo">PROJECT STORMGOD</div>
         <div class="loader-bar-wrap"><div class="loader-bar"></div></div>
     </div>
-
-
 
     <!-- BACKGROUNDS -->
     <div id="bg-wrap"><img id="bg-img" src="" alt="" class="fade-in"></div>
@@ -46,12 +44,23 @@
 
     <!-- ═══ SETTINGS SECTION ═══ -->
     <section id="hero" style="padding-top:110px;">
-        <p class="hero-eyebrow">◈ Config — Preferences</p>
+        <p class="hero-eyebrow">◈ Config — Preferences &amp; Cogs</p>
         <h1 class="hero-h1">SYSTEM<br><em>SETTINGS</em></h1>
-        
-        <div class="cards" style="margin-top:40px;">
+
+        <!-- Settings Search Bar (Settings page only) -->
+        <div id="settings-search-bar-wrap" style="margin-top:26px; padding:16px 20px; background:rgba(0,0,0,0.72); border:1px solid rgba(255,255,255,0.12); border-left:3px solid var(--c2);">
+            <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+                <span style="font-family:'Space Grotesk',sans-serif; font-size:11px; font-weight:700; letter-spacing:0.14em; text-transform:uppercase; color:var(--c2); white-space:nowrap;">SEARCH SETTINGS</span>
+                <input type="search" id="settings-search-input" placeholder="Filter settings, cogs, OSINT, presence, translate, shortcuts..." oninput="filterSettingsModules()" style="margin-bottom:0; flex:1; min-width:220px;">
+                <button type="button" class="btn btn-ghost-dark" style="padding:10px 16px; font-size:12px;" onclick="clearSettingsSearch()">CLEAR</button>
+            </div>
+            <div id="settings-search-status" style="margin-top:8px; font-family:'Space Grotesk',sans-serif; font-size:11px; color:rgba(255,255,255,0.5); letter-spacing:0.06em; text-transform:uppercase;">Showing all settings sections and cog toggles</div>
+        </div>
+
+        <!-- Core 3-Card Header Grid (CFG_1 - CFG_3 kept balanced & aligned) -->
+        <div class="cards" style="margin-top:32px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));">
             <!-- Core config -->
-            <div class="card">
+            <div class="card sg-setting-card" data-search="system parameters access mode private public restrict self allowed user ids notifications prefix">
                 <div class="card-num">CFG_1</div>
                 <div class="card-icon">◈</div>
                 <h3>System Parameters</h3>
@@ -68,8 +77,8 @@
                     </div>
                     <div class="sg-access-mode-desc" style="margin-top:8px; font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.52); line-height:1.4;">Private: Only you &amp; allowed IDs can run commands.</div>
                 </div>
-                
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-top:20px; margin-bottom:15px;">
+
+                <div class="row-switch sg-search-row" data-search="restrict commands self bot account" style="display:flex; justify-content:space-between; align-items:center; margin-top:20px; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Restrict Commands to Self</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Only the bot account can issue commands</span>
@@ -77,52 +86,51 @@
                     <div class="toggle-switch" id="restrictSwitch" onclick="toggleRestrictSelf()"></div>
                 </div>
 
-                <div class="form-group" style="margin-top:10px;">
+                <div class="form-group sg-search-row" data-search="allowed user ids listener" style="margin-top:10px;">
                     <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">Allowed User IDs (Max 3, Comma-separated)</label>
                     <input type="text" id="listener_id" placeholder="123456789, 987654321" onblur="loadUserProfiles()">
                     <div id="user-profiles-container" style="display:flex; gap:10px; margin-top:10px; flex-wrap:wrap;"></div>
                 </div>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="web notifications alerts" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Web Notifications</span>
-                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Alerts on rare catches</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Alerts on events and completions</span>
                     </div>
                     <div class="toggle-switch" id="notifySwitch" onclick="toggleNotifications()"></div>
                 </div>
 
-                <div class="form-group" style="margin-top:20px;">
+                <div class="form-group sg-search-row" data-search="command prefix" style="margin-top:20px;">
                     <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">Command Prefix</label>
                     <input type="text" id="prefix" placeholder="." maxlength="3">
                 </div>
-                
             </div>
 
             <!-- Credentials -->
-            <div class="card">
+            <div class="card sg-setting-card" data-search="credentials accounts hugging face token vision model api">
                 <div class="card-num">CFG_2</div>
                 <div class="card-icon">◎</div>
-                <h3 style="color:var(--c2);">Credentials & Accounts</h3>
+                <h3 style="color:var(--c2);">Credentials &amp; Accounts</h3>
                 <p style="margin-bottom:20px;">Hugging Face API Configuration.</p>
 
-                <div class="form-group">
+                <div class="form-group sg-search-row" data-search="hugging face token">
                     <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Hugging Face Token</label>
                     <input type="text" id="huggingface_token" placeholder="hf_xxxxxxxxxxxxxx">
                 </div>
-                <div class="form-group">
+                <div class="form-group sg-search-row" data-search="vision model id">
                     <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Vision Model ID</label>
                     <input type="text" id="huggingface_model" placeholder="custom/vision_model">
                 </div>
             </div>
 
             <!-- STORM GOD Feature Modules & Toggles -->
-            <div class="card">
+            <div class="card sg-setting-card" data-search="feature modules music snipe autoreply vcmusic afk spammer channels">
                 <div class="card-num">CFG_3</div>
-                <div class="card-icon">⚡</div>
+                <div class="card-icon" style="color:#ff3333;">◈</div>
                 <h3 style="color:#ff3333;">STORM GOD Feature Modules</h3>
-                <p style="margin-bottom:20px; color:rgba(255,255,255,0.5);">Enable or disable specific selfbot features and text commands.</p>
+                <p style="margin-bottom:20px; color:rgba(255,255,255,0.5);">Enable or disable core selfbot engines and text commands.</p>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="music engine mplay" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Music Engine (.music / .mplay)</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">YouTube music search, play, and queue system</span>
@@ -130,7 +138,7 @@
                     <div class="toggle-switch active" id="musicSwitch" onclick="toggleMusicEngine()"></div>
                 </div>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="message snipe deleted" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Message Snipe Engine (.snipe)</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Track and retrieve deleted messages in channels</span>
@@ -138,7 +146,7 @@
                     <div class="toggle-switch active" id="snipeSwitch" onclick="toggleSnipeEngine()"></div>
                 </div>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="autoreply triggers keyword" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">AutoReply Engine (.autoreply)</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Keyword auto-responder and custom triggers</span>
@@ -146,7 +154,7 @@
                     <div class="toggle-switch active" id="autoreplySwitch" onclick="toggleAutoReplyEngine()"></div>
                 </div>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="voice channel music vcmusic vcvideo opus" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Voice Channel Music (.vcmusic / .vcvideo)</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Voice channel Opus audio stream extraction</span>
@@ -154,7 +162,7 @@
                     <div class="toggle-switch active" id="vcmusicSwitch" onclick="toggleVCMusicEngine()"></div>
                 </div>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="afk auto responder online dm" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">AFK Auto-Responder (.afk)</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Auto-reply in DMs &amp; server @mentions/replies (even Online)</span>
@@ -162,7 +170,7 @@
                     <div class="toggle-switch" id="afkSwitch" onclick="toggleAFKEngine()"></div>
                 </div>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; border-top:1px solid rgba(255,255,255,0.08); padding-top:12px;">
+                <div class="row-switch sg-search-row" data-search="message spammer" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; border-top:1px solid rgba(255,255,255,0.08); padding-top:12px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Message Spammer</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Periodic message spawner for test channels</span>
@@ -170,22 +178,25 @@
                     <div class="toggle-switch" id="spamSwitch" onclick="toggleSpammer()"></div>
                 </div>
 
-                <div class="form-group" style="margin-top:15px;">
+                <div class="form-group sg-search-row" data-search="target channel ids discord servers" style="margin-top:15px;">
                     <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:#ff3333;">Target Channel IDs</label>
                     <input type="text" id="spam_channel_id" placeholder="Channel IDs (comma separated)">
-                    <button class="btn btn-ghost-dark" style="width:100%; margin-top:10px;" onclick="loadDiscordServers('spam_channel_id', 'spam-discord-servers-container')">Fetch Discord Servers</button>
+                    <button class="btn btn-ghost-dark" style="width:100%; margin-top:4px;" onclick="loadDiscordServers('spam_channel_id', 'spam-discord-servers-container')">Fetch Discord Servers</button>
                     <div id="spam-discord-servers-container" style="margin-top:10px; max-height:250px; overflow-y:auto; border:1px solid rgba(255,255,255,0.1); padding:10px; border-radius:4px; display:none; flex-direction:column; gap:10px;"></div>
                 </div>
             </div>
+        </div>
 
-            <!-- Always-Awake System Card -->
-            <div class="glass-card" id="settings-awake-card" style="background:rgba(12,12,16,0.52); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);">
+        <!-- ═══ SECTION BELOW: ALWAYS-AWAKE & COGS SWITCHBOARD ═══ -->
+        <div class="cards" style="margin-top:28px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));">
+            <!-- Always-Awake System Card (Matched .card design) -->
+            <div class="card sg-setting-card" id="settings-awake-card" data-search="always awake daemon keep alive render healthz gateway sleep ping interval">
                 <div class="card-num">CFG_4</div>
-                <div class="card-icon" style="color:var(--c2);">◈</div>
+                <div class="card-icon">◈</div>
                 <h3 style="color:var(--c2);">Always-Awake System</h3>
-                <p>Keep Render Free Web Services, Discord Gateway sockets, Supabase, and local Windows hosts continuously awake.</p>
+                <p style="margin-bottom:20px;">Keep Render Web Services, Discord Gateway sockets, Supabase, and local Windows hosts continuously awake.</p>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="enable always awake daemon" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Enable Always-Awake Daemon</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Self-ping /healthz + Gateway liveness watchdog</span>
@@ -193,7 +204,7 @@
                     <div class="toggle-switch active" id="settingsAwakeSwitch" onclick="toggleSettingsAwake()"></div>
                 </div>
 
-                <div class="row-switch" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                <div class="row-switch sg-search-row" data-search="prevent local os sleep windows" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
                     <div>
                         <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Prevent Local OS Sleep (Windows)</span>
                         <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Holds Windows execution lock when running locally</span>
@@ -201,17 +212,17 @@
                     <div class="toggle-switch" id="settingsAwakeSleepSwitch" onclick="toggleSettingsAwakeSleep()"></div>
                 </div>
 
-                <div class="form-group">
+                <div class="form-group sg-search-row" data-search="external render public health url">
                     <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">External Render / Public Health URL (Optional override)</label>
-                    <input type="url" id="awake_keep_alive_url" placeholder="https://your-app.onrender.com/healthz" style="width:100%; padding:10px; background:rgba(0,0,0,0.5); border:1px solid rgba(255,255,255,0.16); color:#fff; border-radius:4px;">
+                    <input type="url" id="awake_keep_alive_url" placeholder="https://your-app.onrender.com/healthz">
                 </div>
 
-                <div class="form-group" style="margin-top:12px;">
+                <div class="form-group sg-search-row" data-search="http self ping interval">
                     <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">HTTP Self-Ping Interval (60-840 sec)</label>
-                    <input type="number" id="awake_interval_sec" min="60" max="840" value="480" style="width:100%; padding:10px; background:rgba(0,0,0,0.5); border:1px solid rgba(255,255,255,0.16); color:#fff; border-radius:4px;">
+                    <input type="number" id="awake_interval_sec" min="60" max="840" value="480">
                 </div>
 
-                <div id="settings-awake-telemetry" style="font-family:monospace; font-size:11px; color:rgba(255,255,255,0.7); background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.08); padding:10px; margin-top:12px; border-radius:4px; line-height:1.5;">
+                <div id="settings-awake-telemetry" style="font-family:monospace; font-size:11px; color:rgba(255,255,255,0.7); background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); padding:10px; margin-top:4px; border-radius:2px; line-height:1.5;">
                     Target: resolving... | HTTP Pings: 0 | Watchdog Restarts: 0
                 </div>
 
@@ -220,14 +231,294 @@
                     <button type="button" class="btn btn-secondary" style="flex:1; padding:10px 14px; font-size:12px;" onclick="pingAwakeNow('ping_all')">TEST PING NOW</button>
                 </div>
             </div>
+
+            <!-- Modular Cogs Category & Per-Cog Toggle Switchboard -->
+            <div class="card sg-setting-card" id="settings-cogs-card" data-search="cogs modules categories enable disable toggle extract saved likes suser text lookups presence profile macros chat utils recon productivity">
+                <div class="card-num">COGS</div>
+                <div class="card-icon">◎</div>
+                <h3>Modular Cogs Switchboard</h3>
+                <p style="margin-bottom:16px;">Enable or disable entire cog categories or individual plug-and-play cogs cleanly.</p>
+
+                <!-- Category-level Master Switches -->
+                <div style="padding:10px 12px; margin-bottom:14px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08);">
+                    <div class="row-switch sg-search-row" data-search="category core cogs extract saved likes suser" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700; color:var(--c2);">[CAT] Core Cogs (extract, saved, likes, suser)</span>
+                        </div>
+                        <div class="toggle-switch active" id="catSwitch-core" onclick="toggleCogCategory('core')"></div>
+                    </div>
+                    <div class="row-switch sg-search-row" data-search="category modular utility cogs text lookups presence profile macros chat recon productivity" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700; color:var(--c2);">[CAT] Utility, Recon &amp; Productivity Cogs</span>
+                        </div>
+                        <div class="toggle-switch active" id="catSwitch-modular" onclick="toggleCogCategory('modular')"></div>
+                    </div>
+                </div>
+
+                <!-- Individual Cogs Toggles Grid (synced live via /api/cogs) -->
+                <div id="settings-cogs-grid" style="display:flex; flex-direction:column; gap:10px; max-height:420px; overflow-y:auto; padding-right:4px;">
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-text-tools" data-search="c-text-tools ascii mock spoiler embed" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-text-tools (.ascii, .mock, .spoiler, .embed)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Text formatting &amp; ASCII art tools</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-text-tools" onclick="toggleSingleCog('c-text-tools')"></div>
+                    </div>
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-lookups" data-search="c-lookups crypto stock weather define tz github reddit movie tv anime manga" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-lookups (.crypto, .weather, .anime, .github...)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Live market, weather, dictionary &amp; media lookups</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-lookups" onclick="toggleSingleCog('c-lookups')"></div>
+                    </div>
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-presence" data-search="c-presence rp playing streaming listening watching rich presence" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-presence (.rp, .playing, .streaming, .listening)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Custom rich presence with buttons &amp; timestamps</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-presence" onclick="toggleSingleCog('c-presence')"></div>
+                    </div>
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-profile-tools" data-search="c-profile-tools avatar banner srvicon saveprofile trackprofile" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-profile-tools (.av, .banner, .saveprofile, .trackprofile)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">High-res avatars, banners &amp; profile tracking</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-profile-tools" onclick="toggleSingleCog('c-profile-tools')"></div>
+                    </div>
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-macros" data-search="c-macros autoreact macro shortcuts templates" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-macros (.autoreact, .macro)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Auto-reactions &amp; phrase macro expansions</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-macros" onclick="toggleSingleCog('c-macros')"></div>
+                    </div>
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-chat-utils" data-search="c-chat-utils firstmsg ghostping typing exportchat translate transcribe srvbackup mutuals" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-chat-utils (.firstmsg, .ghostping, .exportchat...)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Chat tools, typing spoof, translation &amp; STT</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-chat-utils" onclick="toggleSingleCog('c-chat-utils')"></div>
+                    </div>
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-recon" data-search="c-recon perms hiddenchannels roles steal srvbanner vctrack botdetect webhookinfo inviteinfo acttrack" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-recon (.perms, .hiddenchannels, .roles, .steal...)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Server &amp; channel reconnaissance utilities</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-recon" onclick="toggleSingleCog('c-recon')"></div>
+                    </div>
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-productivity" data-search="c-productivity calc run jsonfmt regex passgen todo habit pomo clip sysstats speedtest upload note" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-productivity (.calc, .run, .todo, .pomo, .note...)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Dev tools, SQLite todos/habits/notes &amp; host stats</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-productivity" onclick="toggleSingleCog('c-productivity')"></div>
+                    </div>
+                </div>
+            </div>
         </div>
 
+        <!-- ═══ DEDICATED OSINT CATEGORY SECTION BELOW ═══ -->
+        <div class="cards" id="settings-osint-section" style="margin-top:28px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));">
+            <div class="card sg-setting-card" id="settings-osint-card" data-search="osint intelligence category snowflake userhist heatmap badges inviteresolve dns whois crt headers asn redirect usercheck ghcommits gravatar steam exif revimg wayback gistsearch">
+                <div class="card-num">OSINT</div>
+                <div class="card-icon" style="color:var(--c1);">⬡</div>
+                <h3 style="color:var(--c1);">OSINT Intelligence Category</h3>
+                <p style="margin-bottom:16px;">Discord metadata, network intelligence, identity lookups, and web archives.</p>
+
+                <div class="row-switch sg-search-row" data-search="osint category master switch enable disable" style="display:flex; justify-content:space-between; align-items:center; padding:10px 12px; margin-bottom:16px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1); border-left:2px solid var(--c1);">
+                    <div>
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700; color:#fff;">[CAT] Enable Entire OSINT Category</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Master switch for all 4 OSINT cogs</span>
+                    </div>
+                    <div class="toggle-switch active" id="catSwitch-osint" onclick="toggleCogCategory('osint')"></div>
+                </div>
+
+                <div style="display:flex; flex-direction:column; gap:12px;">
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-osint-discord" data-search="c-osint-discord snowflake userhist heatmap badges inviteresolve" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-osint-discord (.snowflake, .userhist, .heatmap, .badges, .inviteresolve)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Discord footprint &amp; metadata decoders</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-osint-discord" onclick="toggleSingleCog('c-osint-discord')"></div>
+                    </div>
+
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-osint-network" data-search="c-osint-network dns whois crt headers asn redirect iplookup domain" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-osint-network (.dns, .whois, .crt, .headers, .asn, .redirect)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Domain, IP, SSL CT &amp; HTTP redirect intelligence</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-osint-network" onclick="toggleSingleCog('c-osint-network')"></div>
+                    </div>
+
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-osint-identity" data-search="c-osint-identity usercheck ghcommits gravatar steam" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-osint-identity (.usercheck, .ghcommits, .gravatar, .steam)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">Cross-platform handle &amp; profile OSINT</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-osint-identity" onclick="toggleSingleCog('c-osint-identity')"></div>
+                    </div>
+
+                    <div class="row-switch sg-cog-row sg-search-row" data-cog="c-osint-media" data-search="c-osint-media exif revimg wayback gistsearch archive" style="display:flex; justify-content:space-between; align-items:center;">
+                        <div>
+                            <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">c-osint-media (.exif, .revimg, .wayback, .gistsearch)</span>
+                            <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.45);">EXIF tags, reverse search links, Wayback &amp; gists</span>
+                        </div>
+                        <div class="toggle-switch active" id="cogSwitch-c-osint-media" onclick="toggleSingleCog('c-osint-media')"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card sg-setting-card" id="settings-osint-opts" data-search="osint settings track history timeout user agent">
+                <div class="card-num">OSINT_CFG</div>
+                <div class="card-icon">◈</div>
+                <h3 style="color:var(--c2);">OSINT Engine Options</h3>
+                <p style="margin-bottom:20px;">Configure history retention, timeouts, and query headers for OSINT cogs.</p>
+
+                <div class="row-switch sg-search-row" data-search="osint track username avatar history" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+                    <div>
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:14px; font-weight:700;">Passive Username/Avatar History Logger</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Store observed name &amp; avatar changes into SQLite</span>
+                    </div>
+                    <div class="toggle-switch active" id="osintHistorySwitch" onclick="toggleSettingBool('osint_track_history', 'osintHistorySwitch', true)"></div>
+                </div>
+
+                <div class="form-group sg-search-row" data-search="osint http timeout seconds">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">OSINT Request Timeout (sec)</label>
+                    <input type="number" id="osint_http_timeout" min="3" max="30" value="10">
+                </div>
+
+                <div class="form-group sg-search-row" data-search="osint custom user agent">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">OSINT HTTP User-Agent</label>
+                    <input type="text" id="osint_user_agent" placeholder="STORMGOD-Module/1.0">
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══ SEPARATE PER-COG SETTINGS SECTIONS BELOW ═══ -->
+        <div class="cards" id="settings-percog-section" style="margin-top:28px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));">
+            <!-- MOD 1: Text, Lookups & Presence -->
+            <div class="card sg-setting-card" data-search="text tools ascii width embed accent lookups currency temp timezone rich presence rp type text stream url">
+                <div class="card-num">MOD_1</div>
+                <div class="card-icon">◈</div>
+                <h3>Text, Lookups &amp; Presence</h3>
+                <p style="margin-bottom:18px;">Defaults for c-text-tools, c-lookups, and c-presence.</p>
+
+                <div class="form-group sg-search-row" data-search="ascii width text">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">ASCII Banner Width (.ascii)</label>
+                    <input type="number" id="text_ascii_width" min="20" max="80" value="44">
+                </div>
+                <div class="form-group sg-search-row" data-search="crypto fiat currency weather unit timezone">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">Lookup Currency / Temp / Default TZ</label>
+                    <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
+                        <input type="text" id="lookup_currency" placeholder="usd" style="margin-bottom:8px;">
+                        <input type="text" id="lookup_temp_unit" placeholder="c" style="margin-bottom:8px;">
+                        <input type="text" id="lookup_default_tz" placeholder="UTC" style="margin-bottom:8px;">
+                    </div>
+                </div>
+                <div class="form-group sg-search-row" data-search="rich presence default type playing streaming listening">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Default Rich Presence (.rp)</label>
+                    <select id="rp_default_type" style="margin-bottom:10px; background:#0b0b0f;">
+                        <option value="playing">Playing</option>
+                        <option value="streaming">Streaming</option>
+                        <option value="listening">Listening</option>
+                        <option value="watching">Watching</option>
+                    </select>
+                    <input type="text" id="rp_default_text" placeholder="STORM GOD Engine" style="margin-bottom:10px;">
+                    <input type="url" id="rp_stream_url" placeholder="https://twitch.tv/monstercat" style="margin-bottom:8px;">
+                </div>
+            </div>
+
+            <!-- MOD 2: Profiles, Macros & Chat Utilities -->
+            <div class="card sg-setting-card" data-search="profile avatar size auto track macros autoreact templates translate language channel stt transcription typing hide">
+                <div class="card-num">MOD_2</div>
+                <div class="card-icon">◎</div>
+                <h3 style="color:var(--c2);">Profiles, Macros &amp; Chat</h3>
+                <p style="margin-bottom:18px;">Defaults for c-profile-tools, c-macros, and c-chat-utils.</p>
+
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+                    <div class="form-group sg-search-row" data-search="avatar banner size">
+                        <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Avatar CDN Size</label>
+                        <select id="profile_avatar_size" style="background:#0b0b0f;">
+                            <option value="1024">1024px</option>
+                            <option value="2048">2048px</option>
+                            <option value="4096">4096px</option>
+                        </select>
+                    </div>
+                    <div class="form-group sg-search-row" data-search="translate target language">
+                        <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Translate Target Lang</label>
+                        <input type="text" id="translate_target_lang" placeholder="en">
+                    </div>
+                </div>
+
+                <div class="row-switch sg-search-row" data-search="macros auto expand" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                    <div>
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">Auto-Expand Text Macros</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Expand saved shortcuts when typed in chat</span>
+                    </div>
+                    <div class="toggle-switch active" id="macrosExpandSwitch" onclick="toggleSettingBool('macros_auto_expand', 'macrosExpandSwitch', true)"></div>
+                </div>
+
+                <div class="form-group sg-search-row" data-search="macros json templates">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Text Macros JSON (.macro)</label>
+                    <textarea id="macros_json" rows="2" placeholder='{"brb": "Be right back!"}'></textarea>
+                </div>
+
+                <div class="form-group sg-search-row" data-search="autoreact json emoji rules">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Auto-React Rules JSON (.autoreact)</label>
+                    <textarea id="autoreact_json" rows="2" placeholder='{"gg": "+1"}'></textarea>
+                </div>
+
+                <div class="form-group sg-search-row" data-search="translate auto channels stt api speech text">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c2);">Auto-Translate Channel IDs &amp; STT API Key</label>
+                    <input type="text" id="translate_auto_channels" placeholder="Channel IDs comma separated" style="margin-bottom:8px;">
+                    <input type="url" id="stt_api_url" placeholder="https://api-inference.huggingface.co/models/openai/whisper-large-v3-turbo" style="margin-bottom:8px;">
+                    <input type="password" id="stt_api_key" placeholder="Optional custom STT Bearer key (falls back to HF token)" style="margin-bottom:8px;">
+                </div>
+
+                <div class="row-switch sg-search-row" data-search="hide typing indicator spoof" style="display:flex; justify-content:space-between; align-items:center;">
+                    <div>
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">Hide Outgoing Typing Indicator</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Suppress automatic Discord typing calls</span>
+                    </div>
+                    <div class="toggle-switch" id="typingHideSwitch" onclick="toggleSettingBool('typing_hide_all', 'typingHideSwitch', false)"></div>
+                </div>
+            </div>
+
+            <!-- MOD 3: Recon & Productivity -->
+            <div class="card sg-setting-card" data-search="recon tracker vc voice channel activity alert pomodoro minutes code runner notes channel">
+                <div class="card-num">MOD_3</div>
+                <div class="card-icon" style="color:var(--c1);">⬡</div>
+                <h3 style="color:var(--c1);">Recon &amp; Productivity</h3>
+                <p style="margin-bottom:18px;">Defaults for c-recon and c-productivity.</p>
+
+                <div class="form-group sg-search-row" data-search="vc track user ids activity alert channel">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">VC Track User IDs (.vctrack)</label>
+                    <input type="text" id="recon_watch_vc_ids" placeholder="User IDs comma separated">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">Activity Track User IDs (.acttrack)</label>
+                    <input type="text" id="recon_watch_act_ids" placeholder="User IDs comma separated">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">Recon &amp; Notes Channel ID</label>
+                    <input type="text" id="prod_notes_channel" placeholder="Private channel ID for .passgen / alerts">
+                </div>
+
+                <div class="form-group sg-search-row" data-search="pomodoro timer minutes">
+                    <label style="display:block; font-family:'Space Grotesk'; font-size:12px; margin-bottom:5px; color:var(--c1);">Pomodoro Focus Minutes (.pomo)</label>
+                    <input type="number" id="prod_pomo_minutes" min="5" max="90" value="25">
+                </div>
+
+                <div class="row-switch sg-search-row" data-search="allow sandboxed code runner python js" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                    <div>
+                        <span style="display:block; font-family:'Space Grotesk'; font-size:13px; font-weight:700;">Enable Owner-Only Code Runner (.run)</span>
+                        <span style="font-family:'Space Grotesk'; font-size:11px; color:rgba(255,255,255,0.5);">Runs owner code in isolated subprocess (5s timeout)</span>
+                    </div>
+                    <div class="toggle-switch active" id="prodCodeRunSwitch" onclick="toggleSettingBool('prod_allow_code_run', 'prodCodeRunSwitch', true)"></div>
+                </div>
+            </div>
+        </div>
 
         <div style="margin-top:30px; display:flex; justify-content:center; gap:15px; flex-wrap:wrap;">
             <button class="btn btn-primary" style="flex:1; max-width:400px; padding:15px 30px; font-size:16px; letter-spacing:2px; font-family:'Bebas Neue';" onclick="saveCredentialsSettings()">SAVE ALL SETTINGS</button>
             <button class="btn" style="flex:1; max-width:400px; padding:15px 30px; font-size:16px; letter-spacing:2px; font-family:'Bebas Neue'; border-color:var(--c2); color:var(--c2);" onclick="window.location.href='/pages/profiles.html'">CONFIGURE PROFILES</button>
         </div>
-    </section>
     </section>
 
     <!-- FOOTER -->
@@ -237,12 +528,12 @@
             <ul class="footer-links">
                 <li><a href="/pages/index.html">◈ Home</a></li>
                 <li><a href="/pages/settings.html">⬡ Settings</a></li>
-                <li><a href="/pages/premium.html">◉ Premium</a></li>
+                <li><a href="/pages/profiles.html">◈ Profiles</a></li>
                 <li><a href="/pages/about.html">◎ About</a></li>
             </ul>
         </div>
         <div class="footer-bottom">
-            <p class="footer-copy">© 2025 PROJECT STORMGOD — dev by rayzien (v4.0.0)</p>
+            <p class="footer-copy">© 2026 PROJECT STORMGOD — dev by rayzien</p>
             <p class="footer-copy" id="bgCredit">Background: Engine Base</p>
         </div>
     </footer>
@@ -250,8 +541,8 @@
     <!-- Sidebar Menu Placeholder -->
     <div id="sidebar-placeholder"></div>
 
-    <script src="/common/common.js?v=11"></script>
+    <script src="/common/common.js?v=12"></script>
     <script src="/common/navigationbar.js?v=7"></script>
-    <script src="/common/menue.js"></script>
+    <script src="/common/menue.js?v=7"></script>
 </body>
 </html>

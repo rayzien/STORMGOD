@@ -1389,7 +1389,7 @@ footer {
 }
 
 /* Base form elements */
-input[type="text"], input[type="password"], select, textarea {
+input[type="text"], input[type="password"], input[type="url"], input[type="number"], input[type="search"], select, textarea {
     background: rgba(255,255,255,0.05);
     border: 1px solid rgba(255,255,255,0.1);
     color: #fff;
@@ -1401,9 +1401,10 @@ input[type="text"], input[type="password"], select, textarea {
     outline: none;
     transition: border-color 0.3s;
     caret-color: var(--c1);
+    box-sizing: border-box;
 }
 
-input[type="text"]:focus, input[type="password"]:focus, select:focus {
+input[type="text"]:focus, input[type="password"]:focus, input[type="url"]:focus, input[type="number"]:focus, input[type="search"]:focus, select:focus, textarea:focus {
     border-color: var(--c1);
 }
 

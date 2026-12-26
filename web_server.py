@@ -1091,6 +1091,17 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"total": 0, "loaded": 0, "disabled": 0, "unloaded": 0, "error": 0, "cogs": [], "msg": str(e)}).encode("utf-8"))
             return
 
+        if self._clean_path() == "/api/profiles/vault":
+            try:
+                from cogs import _shared as mod_shared
+                saved = mod_shared.list_saved_profiles()
+                tracked = mod_shared.list_tracked_profiles()
+                changes = mod_shared.list_profile_changes(limit=80)
+                self._send_json(200, {"ok": True, "saved": saved, "tracked": tracked, "changes": changes})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+            return
+
         if self.path.startswith("/api/afk"):
             self.send_response(200)
             self.send_header("Content-type", "application/json")
@@ -1492,6 +1503,107 @@ class CustomHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         if not self._check_dashboard_auth():
             return
+        req_post_path = self._clean_path()
+        if req_post_path == "/api/cogs":
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            try:
+                from cog_manager import get_cog_manager
+                mgr = get_cog_manager()
+                action = str(data.get("action") or "").strip().lower()
+                cog_name = str(data.get("name") or "").strip().lower()
+                cat_name = str(data.get("category") or "").strip().lower()
+                if action in ("enable", "disable", "reload"):
+                    if not cog_name:
+                        self._send_json(400, {"ok": False, "error": "Missing cog name."})
+                        return
+                    if action == "enable":
+                        ok, msg = mgr.enable_cog(cog_name)
+                    elif action == "disable":
+                        ok, msg = mgr.disable_cog(cog_name)
+                    else:
+                        ok, msg = mgr.reload_cog(cog_name)
+                elif action in ("enable_category", "disable_category"):
+                    enable_flag = action == "enable_category"
+                    names = data.get("names")
+                    if not isinstance(names, list) or not names:
+                        statuses_now = mgr.list_status()
+                        names = [c["name"] for c in statuses_now if str(c.get("category") or "").lower() == cat_name]
+                    res_list = mgr.set_category_enabled([str(n).strip().lower() for n in names if str(n).strip()], enable_flag)
+                    ok = all(r.get("ok") for r in res_list) if res_list else True
+                    msg = f"{'Enabled' if enable_flag else 'Disabled'} {len(res_list)} cog(s) in {cat_name or 'category'}."
+                else:
+                    self._send_json(400, {"ok": False, "error": "Invalid action. Use enable, disable, reload, enable_category, or disable_category."})
+                    return
+
+                statuses = mgr.list_status()
+                summary = {
+                    "total": len(statuses),
+                    "loaded": sum(1 for c in statuses if c["status"] == "LOADED"),
+                    "disabled": sum(1 for c in statuses if c["status"] == "DISABLED"),
+                    "unloaded": sum(1 for c in statuses if c["status"] == "UNLOADED"),
+                    "error": sum(1 for c in statuses if c["status"] == "ERROR"),
+                    "cogs": statuses,
+                }
+                safe_fresh = _redact_config_for_client(read_config())
+                _broadcast(json.dumps({"type": "config", "data": safe_fresh}))
+                add_log(f"Cog control ({action}): {msg}", record_feed=True)
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "summary": summary, "config": safe_fresh})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+            return
+
+        if req_post_path == "/api/profiles/save":
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            try:
+                from cogs import _shared as mod_shared
+                action = str(data.get("action") or "save").strip().lower()
+                uid = str(data.get("user_id") or data.get("id") or "").strip()
+                if not re.fullmatch(r"\d{15,22}", uid):
+                    self._send_json(400, {"ok": False, "error": "Valid numeric Discord user ID required."})
+                    return
+                if action in ("delete", "unsave", "remove"):
+                    deleted = mod_shared.delete_saved_profile(uid)
+                    record_activity("PROFILE", f"Removed saved profile {uid}", "", "INFO")
+                    self._send_json(200, {"ok": True, "deleted": deleted, "user_id": uid})
+                    return
+                ok, rec = mod_shared.save_profile_record(data)
+                if not ok:
+                    self._send_json(400, {"ok": False, "error": rec.get("error", "Save failed")})
+                    return
+                record_activity("PROFILE", f"Saved profile {rec.get('username') or uid}", uid, "DONE")
+                self._send_json(200, {"ok": True, "profile": rec})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+            return
+
+        if req_post_path == "/api/profiles/track":
+            data, err_code, err_msg = self._read_json_body()
+            if err_code:
+                self._send_json(err_code, {"ok": False, "error": err_msg})
+                return
+            try:
+                from cogs import _shared as mod_shared
+                uid = str(data.get("user_id") or data.get("id") or "").strip()
+                if not re.fullmatch(r"\d{15,22}", uid):
+                    self._send_json(400, {"ok": False, "error": "Valid numeric Discord user ID required."})
+                    return
+                track = _parse_bool_val(data.get("track", True))
+                ok, row = mod_shared.set_track_profile(uid, track=track, snapshot=data)
+                if not ok:
+                    self._send_json(400, {"ok": False, "error": row.get("error", "Track failed")})
+                    return
+                record_activity("TRACK", f"{'Tracking' if track else 'Untracked'} profile {uid}", str(row.get("label") or ""), "DONE" if track else "INFO")
+                self._send_json(200, {"ok": True, "tracking": bool(track), "profile": row})
+            except Exception as e:
+                self._send_json(500, {"ok": False, "error": str(e)})
+            return
+
         if self.path.startswith("/api/afk"):
             data, err_code, err_msg = self._read_json_body()
             if err_code:

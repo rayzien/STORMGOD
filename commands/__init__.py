@@ -261,6 +261,17 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
         return handle_music_skip(bot, token, channel_id, state, guild_id=guild_id)
 
     # ── PLUG-AND-PLAY COGS (e.g. .save, .saved, custom cogs) ──
+    mgr = get_cog_manager()
+    cog_entry = mgr.get_command_entry(cmd)
+    if cog_entry and getattr(cog_entry, "owner_only", False):
+        bot_uid = str((safe_session_user(getattr(bot, "gateway", None)) or {}).get("id") or "")
+        if not is_owner_authorized(author_id, token, self_id=bot_uid or None):
+            lines = [
+                f"Command '{prefix}{cmd}' is owner-only in PUBLIC mode.",
+                "Ask the account owner or switch back to PRIVATE.",
+            ]
+            return lines, "OWNER ONLY COMMAND", f"Command `{prefix}{cmd}` is restricted to the account owner."
+
     cog_ctx = CogContext(
         cmd=cmd,
         args=args,
@@ -276,7 +287,7 @@ def dispatch_command(cmd, args, content, prefix, state, token, channel_id, autho
         update_state=update_state_func,
         message=raw_msg or {},
     )
-    found_cog, cog_result = get_cog_manager().dispatch_command(cmd, cog_ctx)
+    found_cog, cog_result = mgr.dispatch_command(cmd, cog_ctx)
     if found_cog:
         return cog_result
 
